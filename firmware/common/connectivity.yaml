@@ -3,6 +3,7 @@ wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
   fast_connect: true
+  reboot_timeout: 0s   # Keep refreshing local readings while Wi-Fi retries during an outage.
   on_connect:
     - script.execute: fetch_dashboard
 

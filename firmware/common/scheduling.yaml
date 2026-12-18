@@ -23,21 +23,31 @@ script:
       - delay: 45s
       - script.execute: finish_wake
 
-  # Without Wi-Fi, fetch_dashboard never ran and both sensors are still unpolled.
-  # A reconnect during the measurement hands the wake back to the normal fetch.
+  # Share the fallback path between short wakes and continuously awake operation.
+  - id: refresh_offline
+    then:
+      - script.execute: sample_sensors
+      - script.wait: sample_sensors
+      # A reconnect during sampling starts a normal fetch instead.
+      - if:
+          condition:
+            and:
+              - not:
+                  wifi.connected:
+              - lambda: "return !id(fetch_busy) && !id(ota_active);"
+          then:
+            # Don't count this outage again when the initial awake window ends.
+            - lambda: "id(fetch_attempted) = true;"
+            - script.execute: handle_failure
+
   - id: finish_wake
     then:
       - if:
           condition:
             lambda: "return !id(fetch_attempted) && !id(holding_awake) && !id(ota_active);"
           then:
-            - script.execute: sample_sensors
-            - script.wait: sample_sensors
-            - if:
-                condition:
-                  lambda: "return !id(fetch_attempted) && !id(ota_active);"
-                then:
-                  - script.execute: handle_failure
+            - script.execute: refresh_offline
+            - script.wait: refresh_offline
       - script.execute: maybe_sleep
 
   - id: maybe_sleep
@@ -71,9 +81,10 @@ script:
                         uint32_t normal_ms = id(dashboard_refresh).get_update_interval();
                         // Nearly flat battery (2.5 V guard: no battery / bad reading): wake far less
                         float v = id(battery_voltage).state;
-                        if (id(battery_voltage).has_state() && v > 2.5f && v < 3.3f) {
-                          normal_ms = 2 * 3600 * 1000;
-                          ESP_LOGW("sleep", "Battery critical (%.2f V): sleeping 2 h", v);
+                        const bool critical = id(battery_voltage).has_state() && v > 2.5f && v < 3.3f;
+                        if (critical) {
+                          normal_ms = std::max<uint32_t>(normal_ms, 2 * 3600 * 1000);
+                          ESP_LOGW("sleep", "Battery critical (%.2f V): sleeping at least 2 h", v);
                         }
                         auto t = id(sntp_time).now();
                         if (!t.is_valid())
@@ -88,8 +99,10 @@ script:
                         if (night(sod) || night(sod + normal_ms / 1000)) {
                           int until = ne - sod;
                           if (until <= 0) until += day;
+                          const uint32_t night_ms = (uint32_t) until * 1000;
+                          if (critical && night_ms < normal_ms) return normal_ms;
                           ESP_LOGI("sleep", "Night pause: sleeping %d min until %02d:00", until / 60, ${night_end_hour});
-                          return (uint32_t) until * 1000;
+                          return night_ms;
                         }
                         return normal_ms;
 
@@ -119,3 +132,9 @@ interval:
             wifi.connected:
           then:
             - script.execute: fetch_dashboard
+          else:
+            - if:
+                condition:
+                  lambda: "return !id(deep_sleep_mode).state && !id(fetch_busy) && !id(ota_active);"
+                then:
+                  - script.execute: refresh_offline

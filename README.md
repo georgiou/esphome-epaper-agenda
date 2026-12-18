@@ -341,7 +341,10 @@ On the renderer host, follow the steps for your deployment:
   failure, then shows local readings. With no previous image it falls back immediately.
 - A stalled download is cancelled after 30 seconds. An interrupted OTA upload lets
   the board resume its normal sleep schedule. Active uploads still prevent sleep.
-- In Home Assistant, turn **Deep Sleep Mode** off to keep the board awake. Use the
+- With a critical battery reading (above 2.5 V and below 3.3 V), the board schedules
+  at least two hours of sleep, even if the night pause ends sooner.
+- In Home Assistant, turn **Deep Sleep Mode** off to keep the board awake. It continues
+  sampling local readings at the configured interval while Wi-Fi reconnects. Use the
   `refresh_dashboard` action to request a fresh image while connected.
 
 ## Licence
