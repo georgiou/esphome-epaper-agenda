@@ -1,0 +1,543 @@
+# SPDX-License-Identifier: GPL-3.0-only
+substitutions:
+  dashboard_url: !secret dashboard_url
+  # An absent or empty local/ directory gives an empty mapping. See settings.example.yaml.
+  settings: !include_dir_merge_named local
+  sleep_duration: ${settings.get('sleep_duration', '15min')}
+  awake_window: ${settings.get('awake_window', '5min')}
+  night_start_hour: ${settings.get('night_start_hour', 1)}
+  night_end_hour: ${settings.get('night_end_hour', 6)}
+
+esphome:
+  name: waveshare-epaper-154
+  friendly_name: "Desk E-Paper Display"
+  includes:
+    - epd_sleep.h         # wake-button pull-ups / wake reason helpers
+
+  on_boot:
+    # Runs before I2C/SPI (BUS = 1000). Levels are written BEFORE releasing the deep-sleep
+    # hold, so GPIO17 never floats and the battery latch can't drop during a timer wake.
+    - priority: 1100.0
+      then:
+        - lambda: |-
+            gpio_set_level(GPIO_NUM_6, 0);   // LOW = EPD/sensor rail ON (active-low P-FET)
+            gpio_set_level(GPIO_NUM_17, 1);  // HIGH = stay powered on battery
+            gpio_set_direction(GPIO_NUM_6, GPIO_MODE_OUTPUT);
+            gpio_set_direction(GPIO_NUM_17, GPIO_MODE_OUTPUT);
+            gpio_hold_dis(GPIO_NUM_6);
+            gpio_hold_dis(GPIO_NUM_17);
+            epd_wake_pins_after_wake();      // BOOT/PWR back to normal GPIOs for the buttons
+            delay(150);                      // let the rail settle before the SHTC3 and panel are probed
+
+    # Timer wake:  fetch, refresh, straight back to sleep (failsafe if Wi-Fi/server never answer).
+    #              The first wake after the night pause also resets the view to the calendar.
+    # BOOT wake:   switch to the next view, refresh, back to sleep.
+    # Anything else (PWR, power-on, reset, flash): stay awake for the window (OTA / API).
+    - priority: -100.0
+      then:
+        - lambda: |-
+            id(boot_done) = true;
+            if (id(view_idx) < 0 || id(view_idx) > 2) id(view_idx) = 0;   // corrupt NVS value
+            auto t = id(sntp_time).now();
+            if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER && t.is_valid() &&
+                ${night_start_hour} != ${night_end_hour} && t.hour == ${night_end_hour} && t.minute < 30)
+              id(view_idx) = 0;
+        - if:
+            condition:
+              lambda: "return esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER;"
+            then:
+              - script.execute: failsafe_sleep
+            else:
+              - lambda: "id(force_refresh) = true;"   # redraw on manual boots even if unchanged
+              - if:
+                  condition:
+                    lambda: "return epd_wake_button() == 2;"
+                  then:
+                    - lambda: "id(view_idx) = (id(view_idx) + 1) % 3;"
+                    - script.execute: failsafe_sleep
+                  else:
+                    - script.execute: awake_window
+
+# Patched waveshare_epaper (from ESPHome 2026.10.1): no 2.5 s BUSY timeout around the
+# 1.54" V2 deep-sleep command. Drop this once fixed upstream.
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [waveshare_epaper]
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+    advanced:
+      flash_chip: gd
+    sdkconfig_options:
+      CONFIG_ESP_TASK_WDT_TIMEOUT_S: "15"
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  fast_connect: true
+  on_connect:
+    - script.execute: fetch_dashboard
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+
+api:
+  encryption:
+    key: !secret epaper_api_key   # Noise PSK; Home Assistant asks for it when adopting the device
+  reboot_timeout: 0s   # default reboots after 15 min with no API client
+  actions:
+    - action: refresh_dashboard
+      then:
+        - script.execute: fetch_dashboard
+
+ota:
+  platform: esphome
+  encryption: {}  # Require encrypted uploads using the API key. Flash first over USB.
+  # deep_sleep.prevent doesn't stop a manual deep_sleep.enter, so maybe_sleep checks this flag
+  on_begin:
+    - lambda: "id(ota_active) = true;"
+    - deep_sleep.prevent: deep_sleep_ctl
+  on_error:
+    - lambda: "id(ota_active) = false;"
+  on_abort:
+    - lambda: "id(ota_active) = false;"
+
+deep_sleep:
+  id: deep_sleep_ctl
+  sleep_duration: ${sleep_duration}
+  # Either button wakes the board (both pull to GND). Pull-ups are set in epd_sleep.h.
+  esp32_ext1_wakeup:
+    mode: ANY_LOW
+    pins:
+      - number: GPIO0       # BOOT: next view
+        allow_other_uses: true
+        ignore_strapping_warning: true
+      - number: GPIO18      # PWR: wake and stay awake for the window
+        allow_other_uses: true
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/London   # the RTC keeps time through deep sleep; SNTP corrects drift
+
+globals:
+  # Persisted (NVS) so they survive deep sleep. Written only when they change.
+  - id: shown_hash      # FNV-1a of the image currently on the panel; 0 = fallback/nothing
+    type: uint32_t
+    restore_value: yes
+    initial_value: "0"
+  - id: download_failures
+    type: int
+    restore_value: yes
+    initial_value: "0"
+  - id: holding_awake
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: force_refresh
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: view_idx         # 0 auto (agenda / week when today is done), 1 week, 2 TfL
+    type: int
+    restore_value: yes
+    initial_value: "0"
+  - id: fallback_sig     # what the fallback screen last showed; redraw only when it changes
+    type: int
+    restore_value: yes
+    initial_value: "0"
+  - id: ota_active
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: fetch_busy       # a download is in flight; online_image ignores updates meanwhile
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: fetch_started
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: refetch_pending  # a fetch was requested during a download; run it when that ends
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: boot_done        # nothing may sleep until on_boot has decided timer-wake vs awake window
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+script:
+  # Take fresh readings, then fetch the dashboard with them in the query string so the
+  # server can render them into the layout.
+  - id: fetch_dashboard
+    mode: queued
+    max_runs: 3
+    then:
+      - if:
+          condition:
+            # A download is in flight (the 30 s bound covers one that never reported back)
+            lambda: "return id(fetch_busy) && millis() - id(fetch_started) < 30000;"
+          then:
+            - lambda: "id(refetch_pending) = true;"
+          else:
+            - lambda: |-
+                id(fetch_busy) = true;
+                id(fetch_started) = millis();
+                id(refetch_pending) = false;
+            - component.update: shtc
+            - component.update: battery_voltage
+            - delay: 100ms                # SHTC3 measurement takes ~12 ms; leave margin
+            - online_image.set_url:
+                id: dynamic_image
+                url: !lambda |-
+                  static const char *const views[] = {"auto", "week", "tfl"};
+                  auto fmt = [](sensor::Sensor *s, const char *f) -> std::string {
+                    return s->has_state() && std::isfinite(s->state) ? str_sprintf(f, s->state) : "";
+                  };
+                  std::string base = "${dashboard_url}";
+                  return base + (base.find('?') == std::string::npos ? "?" : "&")
+                      + "t="     + fmt(id(room_temp), "%.1f")
+                      + "&rh="   + fmt(id(room_humidity), "%.0f")
+                      + "&bat="  + fmt(id(battery_voltage), "%.2f")
+                      + "&view=" + views[id(view_idx) >= 0 && id(view_idx) < 3 ? id(view_idx) : 0];
+                # update: true (default) starts the download
+
+  # The server or Wi-Fi is unreachable. The panel keeps the last image; after two failures in a
+  # row (or straight away if nothing was ever shown) it switches to the local fallback screen,
+  # redrawn only when what it would show changes. The counter stops at 2, so a long outage
+  # doesn't write flash on every wake.
+  - id: handle_failure
+    then:
+      - lambda: |-
+          if (id(download_failures) < 2) id(download_failures)++;
+          if (id(download_failures) < 2 && id(shown_hash) != 0) return;
+          auto q = [](sensor::Sensor *s, float step) -> int {
+            return s->has_state() && std::isfinite(s->state) ? (int) lroundf(s->state / step) : -9999;
+          };
+          int sig = q(id(room_temp), 0.5f) * 1000 + q(id(room_humidity), 5.0f) * 10 +
+                    (id(battery_voltage).has_state() && id(battery_voltage).state < 3.55f ? 1 : 0);
+          if (id(shown_hash) != 0 || sig != id(fallback_sig)) {
+            id(shown_hash) = 0;
+            id(fallback_sig) = sig;
+            id(epd_display).update();
+          }
+
+  - id: awake_window
+    mode: restart          # a PWR press while awake starts the window again
+    then:
+      - lambda: "id(holding_awake) = true;"
+      - delay: ${awake_window}
+      - lambda: "id(holding_awake) = false;"
+      - script.execute: maybe_sleep
+
+  - id: failsafe_sleep
+    then:
+      - delay: 45s
+      - if:
+          condition:
+            not:
+              wifi.connected:
+          then:
+            - script.execute: handle_failure     # Wi-Fi down: show it rather than a stale image
+      - script.execute: maybe_sleep
+
+  - id: next_view
+    then:
+      - lambda: |-
+          id(view_idx) = (id(view_idx) + 1) % 3;
+          id(force_refresh) = true;
+      - script.execute: fetch_dashboard
+
+  - id: maybe_sleep
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: |-
+              bool downloading = id(fetch_busy) && millis() - id(fetch_started) < 30000;
+              return id(boot_done) && id(deep_sleep_mode).state && !id(holding_awake) &&
+                     !id(ota_active) && !downloading;
+          then:
+            # A button held at sleep entry would wake the board straight away (ext1 is level-
+            # triggered); wait for release.
+            - wait_until:
+                condition:
+                  lambda: "return !id(btn_pwr).state && !id(btn_boot).state;"
+                timeout: 10s
+            - if:
+                condition:
+                  lambda: "return id(ota_active) || id(holding_awake);"   # changed while waiting
+                then:
+                  - logger.log: "Sleep cancelled"
+                else:
+                  - logger.log: "Entering deep sleep"
+                  - lambda: |-
+                      gpio_set_level(GPIO_NUM_6, 1);   // cut the EPD/sensor rail; the panel keeps its image
+                      gpio_hold_en(GPIO_NUM_6);
+                      gpio_hold_en(GPIO_NUM_17);       // keep the latch HIGH or the board powers off on battery
+                      gpio_deep_sleep_hold_en();
+                      epd_wake_pins_for_sleep();
+                  - deep_sleep.enter:
+                      id: deep_sleep_ctl
+                      # Normally ${sleep_duration}. If now, or the next wake, falls inside the night
+                      # pause, sleep straight through to its end instead.
+                      sleep_duration: !lambda |-
+                        // Use the same parsed duration for timer wakes and awake refreshes.
+                        uint32_t normal_ms = id(dashboard_refresh).get_update_interval();
+                        // Nearly flat battery (2.5 V guard: no battery / bad reading): wake far less
+                        float v = id(battery_voltage).state;
+                        if (id(battery_voltage).has_state() && v > 2.5f && v < 3.3f) {
+                          normal_ms = 2 * 3600 * 1000;
+                          ESP_LOGW("sleep", "Battery critical (%.2f V): sleeping 2 h", v);
+                        }
+                        auto t = id(sntp_time).now();
+                        if (!t.is_valid())
+                          return normal_ms;
+                        const int day = 24 * 3600, ns = ${night_start_hour} * 3600, ne = ${night_end_hour} * 3600;
+                        const int sod = t.hour * 3600 + t.minute * 60 + t.second;
+                        // Window may wrap midnight (e.g. 23 -> 6); ns == ne disables it
+                        auto night = [&](int s) {
+                          s %= day;
+                          return ns < ne ? (s >= ns && s < ne) : ns > ne ? (s >= ns || s < ne) : false;
+                        };
+                        if (night(sod) || night(sod + normal_ms / 1000)) {
+                          int until = ne - sod;
+                          if (until <= 0) until += day;
+                          ESP_LOGI("sleep", "Night pause: sleeping %d min until %02d:00", until / 60, ${night_end_hour});
+                          return (uint32_t) until * 1000;
+                        }
+                        return normal_ms;
+
+# --- Buttons (while awake; waking from sleep is handled in on_boot) ---
+binary_sensor:
+  - platform: gpio
+    id: btn_pwr
+    pin:
+      number: GPIO18
+      inverted: true
+      mode: input_pullup
+      allow_other_uses: true
+    filters:
+      - delayed_on: 20ms
+    on_press:
+      # Ignore the press that woke the board; on_boot already handled it
+      - if:
+          condition:
+            lambda: "return millis() > 1500;"
+          then:
+            - lambda: "id(force_refresh) = true;"
+            - script.execute: awake_window
+            - script.execute: fetch_dashboard
+
+  - platform: gpio
+    id: btn_boot
+    pin:
+      number: GPIO0
+      inverted: true
+      mode: input_pullup
+      allow_other_uses: true
+      ignore_strapping_warning: true
+    filters:
+      - delayed_on: 20ms
+    on_press:
+      - if:
+          condition:
+            lambda: "return millis() > 1500;"
+          then:
+            - script.execute: next_view
+
+# --- Hardware Interfaces ---
+# Shared by SHTC3 (0x70) and ES8311 codec (0x18). GPIO14/15 are the codec's I2S MCLK/BCLK.
+i2c:
+  sda: GPIO47
+  scl: GPIO48
+
+spi:
+  clk_pin: GPIO12
+  mosi_pin: GPIO13
+
+# --- Switches ---
+switch:
+  - platform: gpio
+    pin:
+      number: GPIO6
+      inverted: true   # active-LOW enable
+    id: epd_power
+    restore_mode: ALWAYS_ON
+
+  - platform: gpio
+    pin: GPIO17
+    id: power_latch
+    restore_mode: ALWAYS_ON
+
+  - platform: template
+    id: deep_sleep_mode
+    name: "Deep Sleep Mode"
+    icon: mdi:sleep
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+    on_turn_on:
+      - script.execute: maybe_sleep
+    on_turn_off:
+      - deep_sleep.prevent: deep_sleep_ctl
+
+# --- Sensors ---
+sensor:
+  - platform: shtcx
+    id: shtc
+    address: 0x70
+    # Read only by fetch_dashboard, right after wake. Polling while awake publishes
+    # self-heated values: the board warms several °C within minutes of Wi-Fi being on.
+    update_interval: never
+    temperature:
+      id: room_temp
+      name: "Room Temperature"
+    humidity:
+      id: room_humidity
+      name: "Room Humidity"
+
+  # Battery voltage via 1/2 divider
+  - platform: adc
+    pin: GPIO4
+    id: battery_voltage
+    name: "Battery Voltage"
+    attenuation: 12db
+    samples: 8               # average out sag from Wi-Fi transmit bursts
+    update_interval: never   # read by fetch_dashboard
+    filters:
+      - multiply: 2.0
+
+# --- Dynamic Image Fetcher ---
+http_request:
+  id: http_client
+  timeout: 8s          # the renderer answers from memory; this covers a slow Wi-Fi link
+
+image:
+  - platform: online_image
+    url: ${dashboard_url}
+    id: dynamic_image
+    format: PNG
+    type: BINARY
+    buffer_size: 8192
+    resize: 200x200        # buffer is always 200x200 whatever the server sends
+    # Fetches are driven explicitly (wifi on_connect, the interval below, the API action).
+    # A self-scheduled fetch fires during setup, before Wi-Fi, and its error would send a
+    # timer wake straight back to sleep.
+    update_interval: never
+    on_download_finished:
+      # Hash the decoded bitmap rather than relying on ETag/304: the ETag is lost on every
+      # deep sleep, and a 15-minute redraw of an unchanged image costs battery and panel wear.
+      - lambda: |-
+          id(fetch_busy) = false;
+          auto *img = id(dynamic_image);
+          const uint8_t *p = img->get_data_start();
+          const int w = img->get_buffer_width(), ht = img->get_buffer_height();
+          if (p == nullptr || w <= 0 || ht <= 0) return;
+          const size_t n = (size_t) ((w + 7) / 8) * ht;   // 1 bpp rows, byte-aligned
+          uint32_t h = 2166136261u;
+          for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
+          if (h == 0) h = 1;
+          bool changed = (h != id(shown_hash)) || id(download_failures) >= 2 || id(force_refresh);
+          id(download_failures) = 0;
+          id(force_refresh) = false;
+          if (changed) {
+            id(shown_hash) = h;
+            id(epd_display).update();
+          } else {
+            ESP_LOGI("dashboard", "Image unchanged, skipping refresh");
+          }
+      - if:
+          condition:
+            lambda: "return id(refetch_pending);"
+          then:
+            - script.execute: fetch_dashboard
+          else:
+            - script.execute: maybe_sleep
+    on_error:
+      - lambda: "id(fetch_busy) = false;"
+      - if:
+          condition:
+            not:
+              wifi.connected:
+          then:
+            - logger.log: "Fetch failed before Wi-Fi was up; not counting it"
+          else:
+            - script.execute: handle_failure
+            - if:
+                condition:
+                  lambda: "return id(refetch_pending);"
+                then:
+                  - script.execute: fetch_dashboard
+                else:
+                  - script.execute: maybe_sleep
+
+# Periodic refresh while awake (sleep mode off, or during the awake window)
+interval:
+  - id: dashboard_refresh
+    interval: ${sleep_duration}
+    # Without a delay ESPHome fires an interval once within 5 s of boot; if Wi-Fi is already up
+    # by then, that's a second fetch on every quick-connecting wake.
+    startup_delay: ${sleep_duration}
+    then:
+      - if:
+          condition:
+            wifi.connected:
+          then:
+            - script.execute: fetch_dashboard
+
+
+# --- Fonts (fallback screen only) ---
+font:
+  - file: "gfonts://Roboto"
+    id: font_main
+    size: 16
+    glyphs: " %.0123456789:ABCEHILMNORTVWY"
+  - file: "gfonts://Roboto"
+    id: font_large
+    size: 28
+    glyphs: " .-0123456789°C"
+
+# --- E-Paper Panel ---
+# Colour convention for this driver: COLOR_ON = black ink, COLOR_OFF = white paper.
+# Color::WHITE counts as "on", which is why the old lambda came out white-on-black.
+display:
+  - platform: waveshare_epaper
+    id: epd_display
+    cs_pin: GPIO11
+    dc_pin: GPIO10
+    busy_pin: GPIO8
+    reset_pin: GPIO9
+    model: 1.54inv2
+    rotation: 0
+    full_update_every: 20
+    update_interval: never
+    lambda: |-
+      it.fill(COLOR_OFF);
+
+      if (id(download_failures) < 2 && id(dynamic_image)->get_data_start() != nullptr) {
+        // PNG white pixels decode as "on"; map them to paper, dark pixels to ink
+        it.image(0, 0, id(dynamic_image), COLOR_OFF, COLOR_ON);
+        return;
+      }
+
+      // Fallback: server unreachable
+      it.rectangle(0, 0, 200, 200, COLOR_ON);
+      it.print(10, 15, id(font_main), COLOR_ON, "ENVIRONMENT");
+      if (id(room_temp).has_state()) {
+        it.printf(10, 50, id(font_large), COLOR_ON, "%.1f°C", id(room_temp).state);
+      }
+      if (id(room_humidity).has_state()) {
+        it.printf(10, 100, id(font_main), COLOR_ON, "RH: %.0f%%", id(room_humidity).state);
+      }
+      if (id(battery_voltage).has_state() && id(battery_voltage).state < 3.55) {
+        it.filled_rectangle(0, 170, 200, 30, COLOR_ON);
+        it.print(10, 176, id(font_main), COLOR_OFF, "BATTERY LOW");
+      }

@@ -1,0 +1,26 @@
+# Private settings and local launcher
+secrets.yaml
+/local/
+settings.yaml
+.env
+.env.*
+!.env.example
+run.sh
+
+# ESPHome cache and firmware contain credentials
+.esphome/
+*.bin
+*.elf
+
+# Python and local output
+.venv/
+__pycache__/
+*.py[cod]
+*.log
+/*.png
+/renderer/*.png
+*.ics
+*.zip
+*-old
+*-backup
+*~

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Optional: copy to local/settings.yaml and uncomment only the values you want to override.
+# Omitted keys use the current firmware defaults, shown below.
+
+# sleep_duration: 15min   # Timer wakes and refreshes while awake
+# awake_window: 5min      # Time available for OTA after power-on, reset or PWR
+
+# Local hours (0–23). The pause can cross midnight; use equal hours to disable it.
+# night_start_hour: 1
+# night_end_hour: 6

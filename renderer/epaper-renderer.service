@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[Unit]
+Description=E-paper dashboard renderer
+
+[Service]
+# Link this unit from the checkout: %Y is the directory of the original unit file.
+WorkingDirectory=%Y
+ExecStart=%Y/run.example.sh
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
