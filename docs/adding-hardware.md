@@ -64,7 +64,7 @@ substitute the new board ID and size in these examples. Confirm the ID appears i
 `--list` and the selected hardware is present in the resolved configuration:
 
 ```sh
-renderer/.venv/bin/python -m unittest
+python3 -m unittest
 for view in auto week tfl; do
   ./renderer/run.example.sh --render "preview-$view.png" --view "$view" --layout 200x200
 done

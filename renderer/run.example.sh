@@ -9,7 +9,4 @@ if [ -f .env ]; then
     . ./.env
     set +a
 fi
-if [ -x .venv/bin/python ]; then
-    exec .venv/bin/python renderer.py "$@"
-fi
 exec python3 renderer.py "$@"

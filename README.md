@@ -22,27 +22,47 @@ One renderer can serve [multiple displays](#multiple-displays). This is the only
 board profile currently included. See [Adding hardware](docs/adding-hardware.md)
 to contribute another board or panel layout.
 
-Choose where to run the renderer: **Python on your LAN** (below),
-[Docker or Podman](#run-with-docker-or-podman), or [Northflank](docs/northflank.md)
-with managed HTTPS. Only the renderer runs in the cloud; you flash the board locally.
+## Where to run each part
+
+The renderer and the machine you use to flash the board can be separate hosts.
+Clone the repository on each machine you use and run commands from the repository root.
+
+- **Renderer host:** Run [Python on your LAN](#1-try-the-renderer), use
+  [Docker or Podman](#run-with-docker-or-podman), or deploy to [Northflank](docs/northflank.md).
+  Keep calendar credentials here, in `renderer/.env` or your hosting provider's secrets.
+- **Flashing machine:** Go straight to [Flash the board](#3-flash-the-board) if the
+  renderer is running elsewhere. Use `secrets.yaml` and optionally `local/settings.yaml`.
+  You don't need `renderer/.env`, the renderer's Python dependencies or systemd.
 
 ## 1. Try the renderer
 
-Use a Linux host with Python 3.11+ and DejaVu Sans (including the condensed faces if
-available). Install `fonts-dejavu-core` on Debian/Ubuntu or `dejavu-sans-fonts` on Fedora.
-Clone this repository with Git so you can [pull updates](#updating). All commands below
-run from the repository root. The server lives in [`renderer/`](renderer/); the ESPHome
-firmware stays at the root.
+The launcher runs `python3` from your `PATH`. If your system already has Python 3.11+,
+[the Python dependencies](renderer/requirements.txt) and DejaVu Sans, skip installation.
+On Fedora, install missing packages with:
+
+```sh
+sudo dnf install python3-icalendar python3-pillow python3-dateutil dejavu-sans-fonts
+```
+
+**Optional:** If you prefer isolated Python packages or your distribution doesn't
+provide compatible versions, install DejaVu Sans separately (`fonts-dejavu-core` on
+Debian/Ubuntu), then create and activate a virtual environment:
 
 ```sh
 python3 -m venv renderer/.venv
-renderer/.venv/bin/python -m pip install -r renderer/requirements.txt
+. renderer/.venv/bin/activate
+python3 -m pip install -r renderer/requirements.txt
+```
+
+If you use a virtual environment, activate it in each new shell. To render a preview:
+
+```sh
 ./renderer/run.example.sh --render preview.png --now 2026-11-02T08:00 --t 21.5 --rh 45 --bat 3.92
 ```
 
 The launcher writes this preview to `renderer/preview.png`. The default layout is
 `200x200`; `--help` lists the available `--layout` choices for previews. To run the
-renderer tests without fetching live data, use `renderer/.venv/bin/python -m unittest`.
+renderer tests without fetching live data, use `python3 -m unittest`.
 
 With no `CALENDAR_ICS_URL`, the renderer uses demo events. It still requests live TfL
 and Open-Meteo data. For the server, run `./renderer/run.example.sh` and open
@@ -71,8 +91,8 @@ Edit `renderer/.env`. The [example](renderer/.env.example) uses Westminster as a
 - `WEATHER_LAT`, `WEATHER_LON`: forecast coordinates. The renderer and firmware
   both use `Europe/London` for local time.
 
-Run `./renderer/run.example.sh` to start the server. The launcher uses `renderer/.venv`
-if present and sources `renderer/.env` as shell code, so use only a file you control.
+Run `./renderer/run.example.sh` to start the server. The launcher sources
+`renderer/.env` as shell code, so use only a file you control.
 `--bind` and `--port` override the file. Running `renderer/renderer.py` directly reads
 the process environment, not the file.
 
@@ -132,6 +152,8 @@ of that local port. For keyless HTTP on a trusted LAN, use the Python launcher i
 
 ### Optional: run at login with systemd
 
+The service uses `python3` from systemd's `PATH`, not a virtual environment activated
+in your shell. Make sure the dependencies are available to that interpreter.
 Stop any manually started renderer first. From the checkout, link the user service
 using its **absolute path** so it can find the launcher and `renderer/.env`:
 
@@ -222,8 +244,9 @@ esphome -s board_id waveshare-epaper-154 run agenda.yaml --device /dev/ttyACM0
 
 Alternatively, use [flash.sh](flash.sh) with rootless Podman on Linux. It runs the
 pinned ESPHome version without mounting the whole checkout. Firmware inputs,
-including `secrets.yaml` and `local/` if present, are mounted read-only. The build
-cache in `.esphome/` is writable. The renderer's `.env` stays outside the container.
+including `secrets.yaml` and `local/` if present, are mounted read-only. The script
+creates `.esphome/` as needed and reuses it to speed up subsequent builds. The
+renderer’s `.env` stays outside the container.
 
 ```sh
 ./flash.sh --list                  # List board IDs; no secrets or Podman required
@@ -274,17 +297,32 @@ Wi-Fi and ESPHome API/OTA secrets; use separate checkouts for distinct secrets.
 
 ## Updating
 
-Run `./update.sh` from a Git clone. It checks for edits to tracked files, pulls the
-current branch with `git pull --ff-only`, installs requirements into an existing
-`renderer/.venv` and restarts the user service if it's running from this checkout.
-If you started the renderer manually, restart it yourself. For Docker or Podman,
-rebuild the image and recreate the container. For [Northflank](docs/northflank.md#updates),
-deploy the updated Git branch instead.
+In each checkout you want to update, run:
 
-Keep `secrets.yaml`, `renderer/.env` and `local/settings.yaml` private. They're ignored by Git;
-don't recopy the examples or regenerate the API key on updates. New defaults apply
-where you haven't set an override. The script **never flashes the board**. Use the
-[firmware instructions](#install-the-firmware) to apply firmware changes over USB or OTA.
+```sh
+git pull --ff-only
+```
+
+This updates the code only. It doesn't install dependencies, restart services or
+flash the board. Keep your existing private settings and keys.
+
+### Firmware
+
+On the flashing machine, [flash over USB or OTA](#install-the-firmware) when you
+want to apply firmware changes. Skip the renderer steps if it runs elsewhere.
+
+### Renderer
+
+On the renderer host, follow the steps for your deployment:
+
+- **Python:** If the [requirements](renderer/requirements.txt) changed, update the
+  affected packages with your distribution's package manager. If using a virtual
+  environment, activate it and run `python3 -m pip install -r renderer/requirements.txt` instead.
+  To apply renderer changes, stop the running process and start it again with
+  `./renderer/run.example.sh`. If you opted into the [systemd user service](#optional-run-at-login-with-systemd),
+  use `systemctl --user restart epaper-renderer.service` instead.
+- **Docker or Podman:** [Rebuild the image and recreate the container](#run-with-docker-or-podman).
+- **Northflank:** [Deploy the updated Git branch](docs/northflank.md#updates).
 
 ## Daily use
 
