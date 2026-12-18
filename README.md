@@ -2,8 +2,8 @@
 
 A battery-powered calendar, weather and London transport display for the
 [Waveshare ESP32-S3-ePaper-1.54](https://docs.waveshare.com/ESP32-S3-ePaper-1.54).
-The board sends room temperature, humidity and battery voltage to a Python server on
-your local network. The server returns a 200 × 200 monochrome PNG. Calendar credentials
+The board sends room temperature, humidity and battery voltage to a Python server
+on your LAN or behind an HTTPS proxy. The server returns a 200 × 200 monochrome PNG. Calendar credentials
 stay on the server, and the board skips the panel refresh if the image hasn't changed.
 
 | Agenda | Upcoming days | TfL departures |
@@ -11,6 +11,10 @@ stay on the server, and the board skips the panel refresh if the image hasn't ch
 | ![Next event and room readings](docs/screenshots/auto.png) | ![Six days with events](docs/screenshots/week.png) | ![Next trains and service status](docs/screenshots/tfl.png) |
 
 These previews use fictional events, readings and departures. Home Assistant is optional.
+
+Choose where to run the renderer: **Python on your LAN** (below),
+[Docker or Podman](#run-with-docker-or-podman), or [Northflank](docs/northflank.md)
+with managed HTTPS. Only the renderer runs in the cloud; you flash the board locally.
 
 ## 1. Try the renderer
 
@@ -26,7 +30,8 @@ renderer/.venv/bin/python -m pip install -r renderer/requirements.txt
 ./renderer/run.example.sh --render preview.png --now 2026-11-02T08:00 --t 21.5 --rh 45 --bat 3.92
 ```
 
-The launcher writes this preview to `renderer/preview.png`.
+The launcher writes this preview to `renderer/preview.png`. To run the authentication
+tests without fetching live data, use `renderer/.venv/bin/python -m unittest`.
 
 With no `CALENDAR_ICS_URL`, the renderer uses demo events. It still requests live TfL
 and Open-Meteo data. For the server, run `./renderer/run.example.sh` and open
@@ -36,14 +41,16 @@ or `?view=tfl` to switch views. Stop the server with Ctrl+C.
 ## 2. Configure the server
 
 ```sh
-cp renderer/.env.example renderer/.env
+test -e renderer/.env || cp renderer/.env.example renderer/.env
 chmod 600 renderer/.env
 ```
 
 Edit `renderer/.env`. The [example](renderer/.env.example) uses Westminster as a public sample location.
 
-- `RENDERER_BIND`, `RENDERER_PORT`: set the server's LAN address and port for the board.
-  The defaults (`127.0.0.1:8080`) only allow access from the server itself.
+- `RENDERER_BIND`, `RENDERER_PORT`: the defaults (`127.0.0.1:8080`) only allow access
+  from the server itself. Use a private LAN address for direct access from the board.
+- `RENDERER_API_KEY`: [require a Bearer token](#protect-the-renderer-with-an-api-key)
+  on every dashboard and health request. Required for `0.0.0.0` and public addresses.
 - `CALENDAR_ICS_URL`: a private iCalendar feed URL, or several separated by commas.
   For Google Calendar, use **Settings → your calendar → Integrate calendar → Secret address in iCal format**.
   Anyone with the URL can read the feed. Keep it out of the firmware and screenshots.
@@ -58,10 +65,59 @@ if present and sources `renderer/.env` as shell code, so use only a file you con
 `--bind` and `--port` override the file. Running `renderer/renderer.py` directly reads
 the process environment, not the file.
 
-**Keep the server private.** It defaults to loopback. The board needs a reachable LAN
-address, but HTTP is unencrypted and unauthenticated. Restrict port 8080 to the board
-or a trusted network. Don't forward it to the internet. The PNG contains calendar
-entries, `/healthz` reports source status and stop IDs, and `--dump` prints event details.
+### Protect the renderer with an API key
+
+**An API key is not encryption.** The renderer speaks plain HTTP. For remote access,
+put it behind a trusted HTTPS reverse proxy or managed HTTPS ingress, and keep its
+HTTP port private. Forward `Authorization`, disable shared caching and rate-limit
+requests. Never log the header or put keys in URLs. A private bind address alone
+doesn't protect a service exposed through a proxy.
+
+1. Generate a dedicated key with `openssl rand -hex 32`. Don't reuse the ESPHome API/OTA key.
+2. Set `RENDERER_API_KEY` to the raw output in `renderer/.env` or a cloud runtime
+   secret. Restart the renderer. Empty, malformed or shorter-than-32-character keys
+   prevent startup. Omit the variable entirely for unauthenticated local use only.
+3. [Configure the board](#authenticate-the-board) with the same key. If your hosting
+   platform uses Basic Auth, it competes for the same `Authorization` header; use
+   Bearer authentication here instead of stacking both on the same endpoint.
+
+Both `GET` and `HEAD` on `/dashboard_200x200.png` and `/healthz` return `401` without
+valid credentials. Configure monitoring to send the header too. To test from the
+server using a trusted `renderer/.env` without putting the key in the command line:
+
+```sh
+( . ./renderer/.env
+  printf 'Authorization: Bearer %s\n' "$RENDERER_API_KEY" | curl -fsS -H @- https://dashboard.example.com/healthz
+)
+```
+
+Without a key, anyone who can reach the server can read the calendar image and stop
+IDs. Restrict access to a trusted network. `--dump` prints private events locally.
+
+### Run with Docker or Podman
+
+From the repository root, [configure `renderer/.env`](#2-configure-the-server) with
+an [API key](#protect-the-renderer-with-an-api-key). The container listens on
+`0.0.0.0:8080` internally, so it requires a key even when published only on localhost.
+Use `podman` instead of `docker` if preferred.
+
+```sh
+docker build -t epaper-renderer ./renderer
+(
+  set -a
+  . ./renderer/.env
+  docker run --rm -p 127.0.0.1:8080:8080 \
+    -e RENDERER_API_KEY -e CALENDAR_ICS_URL -e TFL_APP_KEY \
+    -e DEPARTURE_STOPS -e DEPARTURE_DIRECTION -e WALK_MINUTES \
+    -e COMMUTE_WINDOW -e TFL_LINES -e WEATHER_LAT -e WEATHER_LON \
+    epaper-renderer
+)
+```
+
+This passes only the listed settings at runtime, not the launcher's bind address or
+port. Test from another terminal using the [authenticated curl example](#protect-the-renderer-with-an-api-key)
+with `http://127.0.0.1:8080/healthz`. For board access, put an HTTPS proxy in front
+of that local port. For keyless HTTP on a trusted LAN, use the Python launcher instead.
 
 ### Optional: run at login with systemd
 
@@ -84,28 +140,50 @@ panel and SHTC3 sensor. Check the [schematic](https://docs.waveshare.com/ESP32-S
 before adapting the GPIO assignments, especially the power latch and switched sensor rail.
 
 ```sh
-cp secrets.example.yaml secrets.yaml
+test -e secrets.yaml || cp secrets.example.yaml secrets.yaml
 chmod 600 secrets.yaml
 openssl rand -base64 32
 ```
 
 Enter your Wi-Fi credentials in `secrets.yaml`, paste the generated key as
-`epaper_api_key`, and set `dashboard_url` to the full PNG URL on the same LAN address
-and port used above. Keep this key for Home Assistant and encrypted OTA updates.
+`epaper_api_key`, and set `dashboard_url` to the full PNG URL on your LAN or HTTPS
+proxy. Keep `epaper_api_key` for Home Assistant and encrypted OTA updates. It is
+separate from the [renderer API key](#protect-the-renderer-with-an-api-key).
+
+### Authenticate the board
+
+If you enabled `RENDERER_API_KEY`, set the final HTTPS URL and the **same** key
+prefixed with `Bearer` and a space in `secrets.yaml`:
+
+```yaml
+dashboard_url: "https://dashboard.example.com/dashboard_200x200.png"
+dashboard_authorization: "Bearer <paste the generated key here>"
+```
+
+Create `local/` if necessary and add this line to `local/settings.yaml`:
+
+```yaml
+dashboard_authorization: !secret dashboard_authorization
+```
+
+The board sends this header only over HTTPS, verifies certificates and disables
+redirects when authentication is configured. The key is embedded in the firmware.
+To rotate it, change both copies, restart the renderer and reflash.
 
 ### Optional: override the schedule
 
-`secrets.yaml` is required. **No settings file is needed.** The defaults are a 15-minute
-sleep/refresh interval, a 5-minute awake window and a 01:00–06:00 night pause.
+`secrets.yaml` is required. **No settings file is needed for the default LAN setup.**
+The defaults are a 15-minute sleep/refresh interval, a 5-minute awake window and
+a 01:00–06:00 night pause.
 To change them without editing tracked files:
 
 ```sh
 mkdir -p local
-cp settings.example.yaml local/settings.yaml
+test -e local/settings.yaml || cp settings.example.yaml local/settings.yaml
 ```
 
-Uncomment only the keys you want to override. For example, this is a complete
-`local/settings.yaml` that changes the refresh interval and nothing else:
+Uncomment only the keys you want to override. For example, to change the refresh
+interval, add this line to `local/settings.yaml`:
 
 ```yaml
 sleep_duration: 30min
@@ -113,7 +191,7 @@ sleep_duration: 30min
 
 `awake_window` also accepts ESPHome durations such as `10min`. Set `night_start_hour`
 and `night_end_hour` to local hours (integers 0–23); equal values disable the pause.
-ESPHome merges YAML files in `local/`, so reserve it for these settings. Removing a key
+ESPHome merges YAML files in `local/`, so reserve it for firmware overrides. Removing a key
 restores its default. Reflash after changing firmware settings.
 
 ### Install the firmware
@@ -147,7 +225,9 @@ your working directory.
 Run `./update.sh` from a Git clone. It checks for edits to tracked files, pulls the
 current branch with `git pull --ff-only`, installs requirements into an existing
 `renderer/.venv` and restarts the user service if it's running from this checkout.
-If you started the renderer manually, restart it yourself.
+If you started the renderer manually, restart it yourself. For Docker or Podman,
+rebuild the image and recreate the container. For [Northflank](docs/northflank.md#updates),
+deploy the updated Git branch instead.
 
 If upgrading from the old layout, move your existing `.env` to `renderer/.env`,
 [recreate the virtual environment](#1-try-the-renderer) under `renderer/` and, if used,

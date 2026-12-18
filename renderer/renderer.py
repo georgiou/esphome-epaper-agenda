@@ -13,6 +13,7 @@ GET /dashboard_200x200.png?t=21.4&rh=48&bat=3.92&view=auto
 Text is never drawn below 18 px (about 2 mm on this panel); ordinary rows are 20 px. See FS_*.
 Missing, empty or implausible values are drawn as "--".
 GET /healthz  -> JSON with the age of each data source (for probes / monitoring).
+When RENDERER_API_KEY is set, both endpoints require Authorization: Bearer <key>.
 
 Values are quantised before drawing (QUANT_*). The board only refreshes the panel when the
 rendered bitmap changes, so jitter below these steps costs no refresh, no battery, no flashing.
@@ -23,6 +24,8 @@ keeps its last good copy when a fetch fails; data older than *_STALE_AFTER is ma
 
 Environment:
   RENDERER_BIND, RENDERER_PORT   listen address and port (default 127.0.0.1:8080).
+  RENDERER_API_KEY  secret bearer token (generate with openssl rand -hex 32).
+                    Required for wildcard and public addresses.
   CALENDAR_ICS_URL  Google Calendar "Secret address in iCal format"; several: comma-separated.
                     Unset: placeholder events.
   DEPARTURE_STOPS   TfL StopPoint IDs, comma-separated (default: Westminster, 940GZZLUWSM).
@@ -42,12 +45,14 @@ From the renderer/ directory:
 Run:      python3 renderer.py [--port 8080] [--bind 127.0.0.1] [--font-dir DIR]
 Preview:  python3 renderer.py --render out.png [--view tfl] [--now 2026-11-02T08:00] [--bat 3.5]
 Debug:    python3 renderer.py --dump [--now ...] [--days 7]  (prints private events)
-The HTTP server has no authentication. Only bind it to a trusted network.
+The server speaks plain HTTP. Put it behind an HTTPS proxy for remote access.
 """
 import argparse
 import concurrent.futures
 import functools
+import hmac
 import io
+import ipaddress
 import json
 import logging
 import math
@@ -1301,7 +1306,7 @@ def load_fonts(font_dir):
 
 # --- HTTP ---------------------------------------------------------------------------------------
 
-def make_handler(fonts):
+def make_handler(fonts, api_key=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "epaper-renderer/1"
         timeout = 10                                  # drop connections that send nothing
@@ -1312,13 +1317,28 @@ def make_handler(fonts):
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                if code == 401:
+                    self.send_header("WWW-Authenticate", 'Bearer realm="epaper"')
                 self.end_headers()
                 if not head:
                     self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):
                 pass                                  # the board gave up; nothing to do
 
+        def _authorized(self):
+            if api_key is None:
+                return True
+            values = self.headers.get_all("Authorization", [])
+            if len(values) != 1:
+                return False
+            scheme, _, token = values[0].partition(" ")
+            return (scheme.lower() == "bearer" and token.isascii()
+                    and hmac.compare_digest(token, api_key))
+
         def _handle(self, head=False):
+            if not self._authorized():
+                self._send(401, "text/plain", b"unauthorized\n", head)
+                return
             url = urlparse(self.path)
             if url.path == "/healthz":
                 self._send(200, "application/json", json.dumps(STORE.health()).encode(), head)
@@ -1346,10 +1366,26 @@ def make_handler(fonts):
             self._handle(head=True)
 
         def log_message(self, fmt, *args):
-            # The request line contains the board's sensor readings.
-            log.debug("%s", fmt % args)
+            # Never log raw requests, including credentials accidentally put in URLs.
+            pass
 
     return Handler
+
+
+def make_server(address, fonts):
+    key = os.environ.get("RENDERER_API_KEY")
+    if key is not None and not re.fullmatch(r"[A-Za-z0-9._~+/-]{32,}=*", key):
+        raise ValueError("Invalid RENDERER_API_KEY. Generate a new key with: openssl rand -hex 32")
+
+    server = ThreadingHTTPServer(address, make_handler(fonts, key))
+    if key is None:
+        # Check the actual bound IP, including when --bind was a hostname.
+        ip = ipaddress.ip_address(server.server_address[0])
+        if ip.is_unspecified or not ip.is_private:
+            server.server_close()
+            raise ValueError("Set RENDERER_API_KEY before binding to a wildcard or public address")
+        log.warning("No RENDERER_API_KEY: anyone who can reach this server can read the dashboard")
+    return server
 
 
 # --- CLI ----------------------------------------------------------------------------------------
@@ -1445,7 +1481,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--port", type=int, default=os.environ.get("RENDERER_PORT") or 8080)
     ap.add_argument("--bind", default=os.environ.get("RENDERER_BIND") or "127.0.0.1",
-                    help="listen address (default: localhost; no authentication)")
+                    help="listen address (default: localhost; public/wildcard requires RENDERER_API_KEY)")
     ap.add_argument("--font-dir", help="directory with DejaVuSans.ttf and DejaVuSans-Bold.ttf")
     ap.add_argument("--dump", action="store_true", help="print diagnostics including private events and exit")
     ap.add_argument("--now", help="pretend it is this local time, e.g. 2026-11-02T08:00")
@@ -1478,19 +1514,22 @@ def main():
     # Listen first, so a request that arrives during start-up waits instead of being refused.
     # Then fill the caches, so the first response doesn't say "unavailable" -- but for no
     # longer than the board is willing to wait (its HTTP timeout is 8 s).
-    srv = ThreadingHTTPServer((a.bind, a.port), make_handler(fonts))
-    srv.daemon_threads = True
-    failed = initial_fetch(timeout=5)
-    stop = threading.Event()
-    start_refreshers(stop, failed)
-    log.info("serving on %s:%d (%d calendar(s), TfL lines: %s)", a.bind, a.port, len(CAL_URLS),
-             ",".join(TFL_LINES) or "disrupted only")
     try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        stop.set()
+        server = make_server((a.bind, a.port), fonts)
+    except ValueError as e:
+        ap.error(str(e))
+    with server:
+        failed = initial_fetch(timeout=5)
+        stop = threading.Event()
+        start_refreshers(stop, failed)
+        log.info("serving on %s:%d (%d calendar(s), TfL lines: %s)", a.bind, a.port, len(CAL_URLS),
+                 ",".join(TFL_LINES) or "disrupted only")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
 
 
 if __name__ == "__main__":

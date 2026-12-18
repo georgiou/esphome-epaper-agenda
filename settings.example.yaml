@@ -2,6 +2,9 @@
 # Optional: copy to local/settings.yaml and uncomment only the values you want to override.
 # Omitted keys use the current firmware defaults, shown below.
 
+# Optional renderer authentication: use an HTTPS dashboard_url and set the secret in secrets.yaml.
+# dashboard_authorization: !secret dashboard_authorization
+
 # sleep_duration: 15min   # Timer wakes and refreshes while awake
 # awake_window: 5min      # Time available for OTA after power-on, reset or PWR
 

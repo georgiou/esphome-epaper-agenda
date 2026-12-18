@@ -418,11 +418,17 @@ sensor:
 # --- Dynamic Image Fetcher ---
 http_request:
   id: http_client
+  verify_ssl: true
+  follow_redirects: ${not settings.get('dashboard_authorization')}  # Never forward credentials.
   timeout: 8s          # the renderer answers from memory; this covers a slow Wi-Fi link
 
 image:
   - platform: online_image
     url: ${dashboard_url}
+    # Send the optional bearer token only over HTTPS, never as a query parameter.
+    request_headers: >-
+      ${ {'Authorization': settings.dashboard_authorization}
+         if dashboard_url.startswith('https://') and settings.get('dashboard_authorization') else {} }
     id: dynamic_image
     format: PNG
     type: BINARY
