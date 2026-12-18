@@ -23,9 +23,19 @@ ota:
     - lambda: "id(ota_active) = true;"
     - deep_sleep.prevent: deep_sleep_ctl
   on_error:
-    - lambda: "id(ota_active) = false;"
+    - script.execute: resume_after_ota
   on_abort:
-    - lambda: "id(ota_active) = false;"
+    - script.execute: resume_after_ota
+
+script:
+  # The sleep deadline may have passed during the upload. Let OTA unwind before
+  # trying again; maybe_sleep still honours a new upload or an active PWR window.
+  - id: resume_after_ota
+    mode: restart
+    then:
+      - lambda: "id(ota_active) = false;"
+      - delay: 1s
+      - script.execute: maybe_sleep
 
 time:
   - platform: sntp

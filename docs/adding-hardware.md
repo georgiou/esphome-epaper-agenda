@@ -30,10 +30,10 @@ scheduling. A board supplies these ESPHome IDs and hooks:
 
 | ID or hook | Contract |
 | --- | --- |
-| `epd_display` | Manual refresh (`update_interval: never`). Draw `dynamic_image` with the right ink polarity, or the offline screen after two failures or when no image is available. |
+| `epd_display` | Manual, synchronous refresh (`update_interval: never`). Draw `dynamic_image` when `download_failures` is zero, otherwise draw the offline screen. Report a failed refresh via component warning/error status before `update()` returns, and clear the warning on success. |
 | `room_temp`, `room_humidity`, `battery_voltage` | Sensors in °C, percent and volts. An absent sensor can be an internal template sensor with `update_interval: never` and no published state. The existing battery warnings assume a single Li-ion cell. |
-| `sample_sensors` | Script that starts measurements and waits for them to finish. The dashboard waits for this script before building the request. |
-| `wait_for_release` | Script that waits for wake buttons to be released, with a timeout. The scheduler checks OTA and the awake window again afterwards. |
+| `sample_sensors` | Start measurements and wait for them to finish with a bounded delay. Both dashboard requests and the offline fallback wait for this script. |
+| `wait_for_release` | Wait for wake buttons to be released, with a timeout. The scheduler rechecks deep sleep mode, OTA, downloads and the awake window afterwards. |
 | `power_down` | Synchronous script for GPIO holds and power sequencing immediately before deep sleep. Do not add delays here. |
 | `esphome.on_boot` | Initialise hardware, set `boot_done` when ready, then start `awake_window` for manual boots or `failsafe_sleep` for short wakes. Wi-Fi connection starts the fetch. |
 
@@ -74,7 +74,16 @@ esphome -s board_id waveshare-epaper-154 compile --only-generate agenda.yaml
 ```
 
 Generation is not a hardware test. Before listing a board as supported, compile
-and test a real device: check refresh and unchanged-image behaviour, offline
-fallback, wake buttons, sleep current and the OTA window. Check both the LAN
-and authenticated HTTPS paths. Only share previews made with fictional data;
-keep generated firmware and local settings private.
+and test a real device over LAN and authenticated HTTPS. Check both wake buttons
+and sleep current, then exercise the failure paths:
+
+- With a dashboard already displayed, disable Wi-Fi for two timer wakes. Check
+  that the first keeps the image and the second shows fresh local readings.
+- Stall a download past 30 seconds. Verify the board releases the connection and
+  returns to sleep unless an awake window or OTA transfer is active.
+- Start OTA near the end of the awake window. Check that the board stays awake
+  during transfer and resumes normal sleep after an abort.
+- Confirm an unchanged image skips refresh. Simulate a driver timeout and check
+  that the same image is retried on the next update.
+
+Only share previews made with fictional data; keep firmware and settings private.

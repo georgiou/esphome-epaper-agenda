@@ -1,5 +1,6 @@
 // ESPHome 2026.10.1 (GPLv3, see LICENSE). Modified 2026-10-31:
 // Wait before deep sleep on 1.54in V2 and skip repeated sleep commands.
+// 2026-12-18: report a BUSY timeout before sleep as a failed refresh.
 #pragma once
 
 #include "esphome/core/component.h"
@@ -131,11 +132,13 @@ class WaveshareEPaperTypeA : public WaveshareEPaper {
     // 1.54" V2 (SSD1681): BUSY stays HIGH once in deep sleep, so waiting AFTER the command
     // always hits the 2.5 s timeout. Wait for any running refresh to finish BEFORE it instead.
     if (this->model_ == WAVESHARE_EPAPER_1_54_IN_V2) {
-      // Already asleep (display() and initialize() both end in deep sleep): the shutdown
-      // hook would otherwise wait on a BUSY line the sleeping controller holds HIGH.
-      if (this->v2_asleep_)
+      // Do not retry a failed or completed update after the board cuts panel power.
+      if (this->v2_asleep_ || this->status_has_warning())
         return;
-      this->wait_until_idle_();
+      if (!this->wait_until_idle_()) {
+        this->status_set_warning();  // refresh completion was not confirmed
+        return;
+      }
       this->v2_asleep_ = true;
     }
     switch (this->model_) {

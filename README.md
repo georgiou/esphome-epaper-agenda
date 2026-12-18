@@ -249,12 +249,11 @@ renderer's `.env` stays outside the container.
 
 `flash.sh` uses two directories under `$XDG_CACHE_HOME` (default `~/.cache`):
 
-- **`esphome/`** mounts at `/cache` for toolchains and compiler caches. Other
-  trusted ESPHome projects can mount the same directory at `/cache` with `:z`.
-  Only share it with projects you trust to read cached objects and modify build tools.
-- **`esphome-epaper-agenda/<checkout-hash>/`** mounts at `/config/.esphome` with
-  `:Z`. Each checkout gets an owner-only directory for firmware and metadata,
-  keyed by its absolute path. Removing it forces a fresh build without removing the toolchains.
+- **`esphome/`** mounts at `/cache` with `:z` for toolchains and downloaded packages.
+  Share it only with trusted projects: they can modify the tools that build your firmware.
+- **`esphome-epaper-agenda/`** mounts at `/config/.esphome` with `:Z`. This owner-only
+  directory holds firmware, metadata and `ccache` objects, which can contain credentials.
+  All checkouts share it, so run only one build at a time.
 
 Running the ESPHome CLI directly still uses `.esphome/` in the checkout.
 
@@ -338,8 +337,10 @@ On the renderer host, follow the steps for your deployment:
 
 - **BOOT** cycles through agenda, upcoming days and departures. **PWR** refreshes
   and keeps the board awake for the configured update window.
-- If the server is unreachable, the board keeps the last image for one failed
-  download, then shows local readings. With no previous image it falls back immediately.
+- If Wi-Fi or the server is unreachable, the board keeps the last image for one
+  failure, then shows local readings. With no previous image it falls back immediately.
+- A stalled download is cancelled after 30 seconds. An interrupted OTA upload lets
+  the board resume its normal sleep schedule. Active uploads still prevent sleep.
 - In Home Assistant, turn **Deep Sleep Mode** off to keep the board awake. Use the
   `refresh_dashboard` action to request a fresh image while connected.
 
@@ -356,9 +357,10 @@ GPLv3 for C++ and MIT for the Python files. Third-party data is subject to the t
 
 [`components/waveshare_epaper/`](components/waveshare_epaper/) is based on
 [ESPHome 2026.10.1](https://github.com/esphome/esphome/tree/2026.10.1/esphome/components/waveshare_epaper).
-The local change (2026-10-31) waits for the 1.54-inch V2 panel to finish refreshing
-**before** sending the deep-sleep command, and avoids putting it to sleep twice.
-BUSY stays high while the panel sleeps. The upstream 2.5-second timeout is unchanged.
+The local driver waits for the 1.54-inch V2 panel to finish refreshing **before**
+sending the deep-sleep command and avoids putting it to sleep twice. BUSY stays
+high while the panel sleeps. If BUSY times out (2.5 seconds), the board keeps the
+last confirmed image hash and retries with a full refresh on the next update.
 
 - Powered by [TfL Open Data](https://tfl.gov.uk/corporate/terms-and-conditions/transport-data-service).
   Contains OS data © Crown copyright and database rights 2016 and Geomni UK Map data © and database rights 2019.

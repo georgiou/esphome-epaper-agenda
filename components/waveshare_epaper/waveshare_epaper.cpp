@@ -1,5 +1,6 @@
 // ESPHome 2026.10.1 (GPLv3, see LICENSE). Modified 2026-10-31:
 // Clear the 1.54in V2 sleep flag when waking the panel.
+// 2026-12-18: report wake timeouts and retry failed updates with a full refresh.
 #include "waveshare_epaper.h"
 #include <bitset>
 #include <cinttypes>
@@ -520,6 +521,9 @@ void WaveshareEPaperTypeA::dump_config() {
   LOG_UPDATE_INTERVAL(this);
 }
 void HOT WaveshareEPaperTypeA::display() {
+  // After a timeout the previous panel contents cannot be used for a partial update.
+  if (this->status_has_warning())
+    this->at_update_ = 0;
   bool full_update = this->at_update_ == 0;
   bool prev_full_update = this->at_update_ == 1;
 
@@ -527,7 +531,10 @@ void HOT WaveshareEPaperTypeA::display() {
     ESP_LOGI(TAG, "Wake up the display");
     this->v2_asleep_ = false;
     this->reset_();
-    this->wait_until_idle_();
+    if (!this->wait_until_idle_()) {
+      this->status_set_warning();
+      return;
+    }
     this->init_display_();
   }
 

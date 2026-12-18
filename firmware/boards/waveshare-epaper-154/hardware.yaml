@@ -175,8 +175,7 @@ sensor:
   - platform: shtcx
     id: shtc
     address: 0x70
-    # Read only by fetch_dashboard, right after wake. Polling while awake publishes
-    # self-heated values: the board warms several °C within minutes of Wi-Fi being on.
+    # Sample on demand for a dashboard fetch or an offline fallback, not continuously.
     update_interval: never
     temperature:
       id: room_temp
@@ -192,7 +191,7 @@ sensor:
     name: "Battery Voltage"
     attenuation: 12db
     samples: 8               # average out sag from Wi-Fi transmit bursts
-    update_interval: never   # read by fetch_dashboard
+    update_interval: never   # read by sample_sensors
     filters:
       - multiply: 2.0
 
@@ -224,7 +223,8 @@ display:
     lambda: |-
       it.fill(COLOR_OFF);
 
-      if (id(download_failures) < 2 && id(dynamic_image)->get_data_start() != nullptr) {
+      // A failed request can leave the previous image in RAM. Never use it for fallback.
+      if (id(download_failures) == 0 && id(dynamic_image)->get_data_start() != nullptr) {
         // PNG white pixels decode as "on"; map them to paper, dark pixels to ink
         it.image(0, 0, id(dynamic_image), COLOR_OFF, COLOR_ON);
         return;
@@ -233,10 +233,10 @@ display:
       // Fallback: server unreachable
       it.rectangle(0, 0, 200, 200, COLOR_ON);
       it.print(10, 15, id(font_main), COLOR_ON, "ENVIRONMENT");
-      if (id(room_temp).has_state()) {
+      if (id(room_temp).has_state() && std::isfinite(id(room_temp).state)) {
         it.printf(10, 50, id(font_large), COLOR_ON, "%.1f°C", id(room_temp).state);
       }
-      if (id(room_humidity).has_state()) {
+      if (id(room_humidity).has_state() && std::isfinite(id(room_humidity).state)) {
         it.printf(10, 100, id(font_main), COLOR_ON, "RH: %.0f%%", id(room_humidity).state);
       }
       if (id(battery_voltage).has_state() && id(battery_voltage).state < 3.55) {

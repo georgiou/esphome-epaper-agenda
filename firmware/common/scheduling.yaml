@@ -16,17 +16,28 @@ script:
       - lambda: "id(holding_awake) = true;"
       - delay: ${awake_window}
       - lambda: "id(holding_awake) = false;"
-      - script.execute: maybe_sleep
+      - script.execute: finish_wake
 
   - id: failsafe_sleep
     then:
       - delay: 45s
+      - script.execute: finish_wake
+
+  # Without Wi-Fi, fetch_dashboard never ran and both sensors are still unpolled.
+  # A reconnect during the measurement hands the wake back to the normal fetch.
+  - id: finish_wake
+    then:
       - if:
           condition:
-            not:
-              wifi.connected:
+            lambda: "return !id(fetch_attempted) && !id(holding_awake) && !id(ota_active);"
           then:
-            - script.execute: handle_failure     # Wi-Fi down: show it rather than a stale image
+            - script.execute: sample_sensors
+            - script.wait: sample_sensors
+            - if:
+                condition:
+                  lambda: "return !id(fetch_attempted) && !id(ota_active);"
+                then:
+                  - script.execute: handle_failure
       - script.execute: maybe_sleep
 
   - id: maybe_sleep
@@ -35,15 +46,17 @@ script:
       - if:
           condition:
             lambda: |-
-              bool downloading = id(fetch_busy) && millis() - id(fetch_started) < 30000;
               return id(boot_done) && id(deep_sleep_mode).state && !id(holding_awake) &&
-                     !id(ota_active) && !downloading;
+                     !id(ota_active) && !id(fetch_busy);
           then:
             - script.execute: wait_for_release
             - script.wait: wait_for_release
             - if:
                 condition:
-                  lambda: "return id(ota_active) || id(holding_awake);"   # changed while waiting
+                  # Any of these may have changed during the button-release wait.
+                  lambda: |-
+                    return !id(deep_sleep_mode).state || id(holding_awake) ||
+                           id(ota_active) || id(fetch_busy);
                 then:
                   - logger.log: "Sleep cancelled"
                 else:

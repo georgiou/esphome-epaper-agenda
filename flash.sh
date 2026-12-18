@@ -65,14 +65,13 @@ if [ "$ota" = false ]; then
     set -- --device="$device" --group-add keep-groups "$@"
 fi
 
-# Share ESPHome toolchains, but isolate firmware containing credentials by checkout.
+# Share toolchains only. Compiled objects can embed the same secrets as firmware.
 case "${XDG_CACHE_HOME:-}" in
     /*) cache_home=$XDG_CACHE_HOME ;;
     *)  cache_home=${HOME:?}/.cache ;;
 esac
 tools_cache="$cache_home/esphome"
-checkout=$(pwd -P | sha256sum)
-project_cache="$cache_home/esphome-epaper-agenda/${checkout%% *}"
+project_cache="$cache_home/esphome-epaper-agenda"
 mkdir -p "$tools_cache" "$project_cache"
 chmod 700 "$project_cache"
 
@@ -81,6 +80,7 @@ if [ -d local ]; then
     set -- -v "$PWD/local:/config/local:ro,Z" "$@"
 fi
 exec podman run --rm -it --net host \
+    -e CCACHE_DIR=/config/.esphome/ccache \
     -v "$PWD/agenda.yaml:/config/agenda.yaml:ro,Z" \
     -v "$PWD/firmware:/config/firmware:ro,Z" \
     -v "$PWD/components:/config/components:ro,Z" \
