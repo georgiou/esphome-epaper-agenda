@@ -65,8 +65,18 @@ if [ "$ota" = false ]; then
     set -- --device="$device" --group-add keep-groups "$@"
 fi
 
-# Only expose firmware inputs and the build cache, not renderer/.env or Git data.
-mkdir -p .esphome
+# Share ESPHome toolchains, but isolate firmware containing credentials by checkout.
+case "${XDG_CACHE_HOME:-}" in
+    /*) cache_home=$XDG_CACHE_HOME ;;
+    *)  cache_home=${HOME:?}/.cache ;;
+esac
+tools_cache="$cache_home/esphome"
+checkout=$(pwd -P | sha256sum)
+project_cache="$cache_home/esphome-epaper-agenda/${checkout%% *}"
+mkdir -p "$tools_cache" "$project_cache"
+chmod 700 "$project_cache"
+
+# Use the shared SELinux label (:z) only for /cache, not private project files.
 if [ -d local ]; then
     set -- -v "$PWD/local:/config/local:ro,Z" "$@"
 fi
@@ -75,5 +85,6 @@ exec podman run --rm -it --net host \
     -v "$PWD/firmware:/config/firmware:ro,Z" \
     -v "$PWD/components:/config/components:ro,Z" \
     -v "$PWD/secrets.yaml:/config/secrets.yaml:ro,Z" \
-    -v "$PWD/.esphome:/config/.esphome:Z" \
+    -v "$tools_cache:/cache:z" \
+    -v "$project_cache:/config/.esphome:Z" \
     "$@"

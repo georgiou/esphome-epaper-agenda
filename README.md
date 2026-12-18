@@ -244,9 +244,19 @@ esphome -s board_id waveshare-epaper-154 run agenda.yaml --device /dev/ttyACM0
 
 Alternatively, use [flash.sh](flash.sh) with rootless Podman on Linux. It runs the
 pinned ESPHome version without mounting the whole checkout. Firmware inputs,
-including `secrets.yaml` and `local/` if present, are mounted read-only. The script
-creates `.esphome/` as needed and reuses it to speed up subsequent builds. The
-renderer’s `.env` stays outside the container.
+including `secrets.yaml` and `local/` if present, are mounted read-only. The
+renderer's `.env` stays outside the container.
+
+`flash.sh` uses two directories under `$XDG_CACHE_HOME` (default `~/.cache`):
+
+- **`esphome/`** mounts at `/cache` for toolchains and compiler caches. Other
+  trusted ESPHome projects can mount the same directory at `/cache` with `:z`.
+  Only share it with projects you trust to read cached objects and modify build tools.
+- **`esphome-epaper-agenda/<checkout-hash>/`** mounts at `/config/.esphome` with
+  `:Z`. Each checkout gets an owner-only directory for firmware and metadata,
+  keyed by its absolute path. Removing it forces a fresh build without removing the toolchains.
+
+Running the ESPHome CLI directly still uses `.esphome/` in the checkout.
 
 ```sh
 ./flash.sh --list                  # List board IDs; no secrets or Podman required
@@ -263,7 +273,7 @@ address with the board's IP. `--ota` skips USB passthrough:
 
 With the ESPHome CLI, use the board's IP instead of the serial device after `--device`.
 
-**Never share `secrets.yaml`, `local/`, `renderer/.env`, `.esphome/` or compiled firmware.** The build
+**Never share `secrets.yaml`, `local/`, `renderer/.env`, the private project cache or compiled firmware.** The build
 includes Wi-Fi credentials and the API key. Git ignore rules don't protect a ZIP of
 your working directory.
 
