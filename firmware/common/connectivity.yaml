@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-3.0-only
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  fast_connect: true
+  on_connect:
+    - script.execute: fetch_dashboard
+
+api:
+  encryption:
+    key: !secret epaper_api_key   # Noise PSK; Home Assistant asks for it when adopting the device
+  reboot_timeout: 0s   # default reboots after 15 min with no API client
+  actions:
+    - action: refresh_dashboard
+      then:
+        - script.execute: fetch_dashboard
+
+ota:
+  platform: esphome
+  encryption: {}  # Require encrypted uploads using the API key. Flash first over USB.
+  # deep_sleep.prevent doesn't stop a manual deep_sleep.enter, so maybe_sleep checks this flag
+  on_begin:
+    - lambda: "id(ota_active) = true;"
+    - deep_sleep.prevent: deep_sleep_ctl
+  on_error:
+    - lambda: "id(ota_active) = false;"
+  on_abort:
+    - lambda: "id(ota_active) = false;"
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/London   # the RTC keeps time through deep sleep; SNTP corrects drift
+
+http_request:
+  id: http_client
+  verify_ssl: true
+  follow_redirects: ${not settings.get('dashboard_authorization')}  # Never forward credentials.
+  timeout: 8s          # the renderer answers from memory; this covers a slow Wi-Fi link

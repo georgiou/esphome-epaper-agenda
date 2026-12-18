@@ -1,0 +1,77 @@
+# Adding hardware
+
+The firmware describes the electronics. The renderer chooses a layout by **pixel
+size**, not by board model. Two boards with the same monochrome resolution can
+use the same renderer URL. A different resolution needs a layout, not a second
+calendar fetcher or a separate server.
+
+## Add a board profile
+
+1. Copy [`waveshare-epaper-154.yaml`](../waveshare-epaper-154.yaml) to a new file
+   at the repository root. Choose a unique default `device_name`, a friendly name
+   and a new `board` package path. Keep `secrets.yaml` and the optional `local/`
+   directory next to the entry point. Don't put personal settings in the profile.
+2. Create `firmware/boards/<board>/hardware.yaml`. Use the
+   [Waveshare profile](../firmware/boards/waveshare-epaper-154/hardware.yaml) as a
+   reference, **not** as a generic pinout. Verify power polarity, hold pins, wake
+   sources, battery divider and panel driver against the new board's schematic
+   before applying power. The local display driver and `epd_sleep.h` are specific
+   to the reference hardware; omit them unless needed. ESPHome `includes` paths
+   are relative to the root entry point.
+3. Set `dashboard_size` to the width and height **after rotation**, e.g. `200x200`.
+   Set `dashboard_url` in your own `secrets.yaml` to the matching full PNG URL.
+   Resize the local offline screen too. The shared image decoder and change hash
+   currently expect 1-bit pixels, not a colour panel.
+
+The [common packages](../firmware/common/) handle networking, encrypted OTA,
+HTTPS authentication, image downloads, view changes, fallback decisions and
+scheduling. A board supplies these ESPHome IDs and hooks:
+
+| ID or hook | Contract |
+| --- | --- |
+| `epd_display` | Manual refresh (`update_interval: never`). Draw `dynamic_image` with the right ink polarity, or the offline screen after two failures or when no image is available. |
+| `room_temp`, `room_humidity`, `battery_voltage` | Sensors in °C, percent and volts. An absent sensor can be an internal template sensor with `update_interval: never` and no published state. The existing battery warnings assume a single Li-ion cell. |
+| `sample_sensors` | Script that starts measurements and waits for them to finish. The dashboard waits for this script before building the request. |
+| `wait_for_release` | Script that waits for wake buttons to be released, with a timeout. The scheduler checks OTA and the awake window again afterwards. |
+| `power_down` | Synchronous script for GPIO holds and power sequencing immediately before deep sleep. Do not add delays here. |
+| `esphome.on_boot` | Initialise hardware, set `boot_done` when ready, then start `awake_window` for manual boots or `failsafe_sleep` for short wakes. Wi-Fi connection starts the fetch. |
+
+Use `deep_sleep` in the board profile to add hardware wake sources. For a script
+hook that needs no action, use `then: []`. Buttons can call `next_view` or
+`fetch_dashboard`. Don't copy the shared packages into each board directory.
+
+## Add a monochrome layout
+
+1. Create `renderer/layouts/layout_<width>x<height>.py`. Use
+   [`layout_200x200.py`](../renderer/layouts/layout_200x200.py) as a reference.
+   Define integer constants `W` and `H`, `draw(canvas, fonts, data)` and
+   `draw_error(canvas, fonts, message)`. Draw on the supplied Pillow `ImageDraw`
+   canvas: `0` is black, `1` is white. The renderer creates and encodes the PNG.
+2. Use the [`Dashboard` data and helpers](../renderer/layouts/common.py). Handle
+   `auto`, `week` and `tfl`, including unavailable data and missing readings.
+   Layouts should not fetch feeds, read credentials or modify the shared cache.
+3. Import the module and add it to the tuple in the
+   [layout registry](../renderer/layouts/__init__.py). Register only one layout
+   per size. This enables both `--layout <width>x<height>` and
+   `/dashboard_<width>x<height>.png`. Unregistered sizes return `404`.
+   Rebuild the container if you use one; `layouts/*.py` is included automatically.
+
+## Check a contribution
+
+From the repository root with the [renderer dependencies installed](../README.md#1-try-the-renderer),
+substitute the new entry point and size in these examples:
+
+```sh
+renderer/.venv/bin/python -m unittest
+for view in auto week tfl; do
+  ./renderer/run.example.sh --render "preview-$view.png" --view "$view" --layout 200x200
+done
+esphome config waveshare-epaper-154.yaml
+esphome compile --only-generate waveshare-epaper-154.yaml
+```
+
+Generation is not a hardware test. Before listing a board as supported, compile
+and test a real device: check refresh and unchanged-image behaviour, offline
+fallback, wake buttons, sleep current and the OTA window. Check both the LAN
+and authenticated HTTPS paths. Only share previews made with fictional data;
+keep generated firmware and local settings private.

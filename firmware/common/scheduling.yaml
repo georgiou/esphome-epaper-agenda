@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: GPL-3.0-only
+substitutions:
+  sleep_duration: ${settings.get('sleep_duration', '15min')}
+  awake_window: ${settings.get('awake_window', '5min')}
+  night_start_hour: ${settings.get('night_start_hour', 1)}
+  night_end_hour: ${settings.get('night_end_hour', 6)}
+
+deep_sleep:
+  id: deep_sleep_ctl
+  sleep_duration: ${sleep_duration}
+
+script:
+  - id: awake_window
+    mode: restart          # a PWR press while awake starts the window again
+    then:
+      - lambda: "id(holding_awake) = true;"
+      - delay: ${awake_window}
+      - lambda: "id(holding_awake) = false;"
+      - script.execute: maybe_sleep
+
+  - id: failsafe_sleep
+    then:
+      - delay: 45s
+      - if:
+          condition:
+            not:
+              wifi.connected:
+          then:
+            - script.execute: handle_failure     # Wi-Fi down: show it rather than a stale image
+      - script.execute: maybe_sleep
+
+  - id: maybe_sleep
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: |-
+              bool downloading = id(fetch_busy) && millis() - id(fetch_started) < 30000;
+              return id(boot_done) && id(deep_sleep_mode).state && !id(holding_awake) &&
+                     !id(ota_active) && !downloading;
+          then:
+            - script.execute: wait_for_release
+            - script.wait: wait_for_release
+            - if:
+                condition:
+                  lambda: "return id(ota_active) || id(holding_awake);"   # changed while waiting
+                then:
+                  - logger.log: "Sleep cancelled"
+                else:
+                  - logger.log: "Entering deep sleep"
+                  - script.execute: power_down  # synchronous; no delay before entering sleep
+                  - deep_sleep.enter:
+                      id: deep_sleep_ctl
+                      # Normally ${sleep_duration}. If now, or the next wake, falls inside the night
+                      # pause, sleep straight through to its end instead.
+                      sleep_duration: !lambda |-
+                        // Use the same parsed duration for timer wakes and awake refreshes.
+                        uint32_t normal_ms = id(dashboard_refresh).get_update_interval();
+                        // Nearly flat battery (2.5 V guard: no battery / bad reading): wake far less
+                        float v = id(battery_voltage).state;
+                        if (id(battery_voltage).has_state() && v > 2.5f && v < 3.3f) {
+                          normal_ms = 2 * 3600 * 1000;
+                          ESP_LOGW("sleep", "Battery critical (%.2f V): sleeping 2 h", v);
+                        }
+                        auto t = id(sntp_time).now();
+                        if (!t.is_valid())
+                          return normal_ms;
+                        const int day = 24 * 3600, ns = ${night_start_hour} * 3600, ne = ${night_end_hour} * 3600;
+                        const int sod = t.hour * 3600 + t.minute * 60 + t.second;
+                        // Window may wrap midnight (e.g. 23 -> 6); ns == ne disables it
+                        auto night = [&](int s) {
+                          s %= day;
+                          return ns < ne ? (s >= ns && s < ne) : ns > ne ? (s >= ns || s < ne) : false;
+                        };
+                        if (night(sod) || night(sod + normal_ms / 1000)) {
+                          int until = ne - sod;
+                          if (until <= 0) until += day;
+                          ESP_LOGI("sleep", "Night pause: sleeping %d min until %02d:00", until / 60, ${night_end_hour});
+                          return (uint32_t) until * 1000;
+                        }
+                        return normal_ms;
+
+switch:
+  - platform: template
+    id: deep_sleep_mode
+    name: "Deep Sleep Mode"
+    icon: mdi:sleep
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+    on_turn_on:
+      - script.execute: maybe_sleep
+    on_turn_off:
+      - deep_sleep.prevent: deep_sleep_ctl
+
+# Periodic refresh while awake (sleep mode off, or during the awake window)
+interval:
+  - id: dashboard_refresh
+    interval: ${sleep_duration}
+    # Without a delay ESPHome fires an interval once within 5 s of boot; if Wi-Fi is already up
+    # by then, that's a second fetch on every quick-connecting wake.
+    startup_delay: ${sleep_duration}
+    then:
+      - if:
+          condition:
+            wifi.connected:
+          then:
+            - script.execute: fetch_dashboard

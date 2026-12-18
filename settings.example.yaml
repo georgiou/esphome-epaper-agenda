@@ -2,6 +2,10 @@
 # Optional: copy to local/settings.yaml and uncomment only the values you want to override.
 # Omitted keys use the current firmware defaults, shown below.
 
+# Give each display a unique ESPHome name. This is also its non-secret renderer ID.
+# device_name: office-display
+# friendly_name: Office Display
+
 # Optional renderer authentication: use an HTTPS dashboard_url and set the secret in secrets.yaml.
 # dashboard_authorization: !secret dashboard_authorization
 

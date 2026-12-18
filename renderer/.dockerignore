@@ -3,3 +3,6 @@
 **
 !requirements.txt
 !renderer.py
+!layouts/
+layouts/**
+!layouts/*.py

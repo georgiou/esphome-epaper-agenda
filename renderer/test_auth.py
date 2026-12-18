@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Exercise the HTTP authentication boundary without fetching feeds or loading fonts."""
+"""Exercise authentication, device IDs and routing without fetching feeds or loading fonts."""
 import http.client
 import os
 import threading
@@ -19,6 +19,7 @@ DASHBOARD = "/dashboard_200x200.png?view=week&t=21.5"
 class RendererAuthTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, RENDERER_API_KEY=KEY))
+        self.enterContext(patch.object(renderer, "STEADY", renderer.Hysteresis()))
         self.render = self.enterContext(patch.object(renderer, "render", return_value=b"test image"))
         self.health = self.enterContext(patch.object(renderer.STORE, "health", return_value={"ok": True}))
 
@@ -30,12 +31,14 @@ class RendererAuthTests(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(server.shutdown)
 
-    def request(self, path, *credentials, method="GET"):
+    def request(self, path, *credentials, method="GET", devices=()):
         conn = http.client.HTTPConnection(*self.address, timeout=3)
         try:
             conn.putrequest(method, path)
             for value in credentials:
                 conn.putheader("Authorization", value)
+            for device in devices:
+                conn.putheader("X-Device-ID", device)
             conn.endheaders()
             with conn.getresponse() as response:
                 self.assertEqual(response.getheader("Cache-Control"), "no-store")
@@ -65,6 +68,40 @@ class RendererAuthTests(unittest.TestCase):
         self.assertEqual(self.request("/healthz", f"Bearer {KEY}")[0], 200)
         status, headers, body = self.request("/healthz", f"bearer {KEY}", method="HEAD")
         self.assertEqual((status, headers["Content-Type"], body), (200, "application/json", b""))
+
+    def test_devices_behind_one_proxy_round_independently(self):
+        self.start_server()
+
+        def readings(device, values):
+            path = "/dashboard_200x200.png?" + values
+            ids = (device,) if device else ()
+            self.assertEqual(self.request(path, f"Bearer {KEY}", devices=ids)[0], 200)
+            return self.render.call_args.args[:3]
+
+        # The second reading rounds up on a fresh device, but isn't enough of a
+        # change to trigger a redraw on one still showing the first reading.
+        first, second = "t=20&rh=40&bat=3.90", "t=20.3&rh=43&bat=3.93"
+        office = readings("office", first)
+        self.assertEqual(readings("kitchen", second), (20.5, 45, 3.95))
+        self.assertEqual(readings("office", second), office)
+        self.assertEqual(readings(None, second), (20.5, 45, 3.95))  # legacy firmware
+
+    def test_device_id_is_not_a_credential(self):
+        self.start_server()
+        self.assertEqual(self.request(DASHBOARD, devices=("office",))[0], 401)
+        for devices in (("",), ("x" * 64,), ("invalid name",), ("one", "two")):
+            self.assertEqual(self.request(DASHBOARD, f"Bearer {KEY}", devices=devices)[0], 400)
+        self.render.assert_not_called()
+
+    def test_only_registered_layouts_are_routed(self):
+        self.start_server()
+        path = "/dashboard_96x48.png"
+        self.assertEqual(self.request(path, f"Bearer {KEY}")[0], 404)
+        self.render.assert_not_called()
+        with patch.dict(renderer.layouts.BY_SIZE, {"96x48": object()}):
+            self.assertEqual(self.request(path)[0], 401)
+            self.assertEqual(self.request(path, f"Bearer {KEY}")[0], 200)
+            self.assertEqual(self.render.call_args.kwargs["layout"], "96x48")
 
     def test_local_without_key(self):
         del os.environ["RENDERER_API_KEY"]

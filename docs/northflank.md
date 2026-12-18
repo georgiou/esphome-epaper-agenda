@@ -97,6 +97,10 @@ dashboard_authorization: !secret dashboard_authorization
 [Flash the firmware](../README.md#install-the-firmware). Use the final HTTPS URL:
 the board won't send the key over HTTP or follow redirects with it enabled.
 
+For [multiple displays](../README.md#multiple-displays), give each board a unique
+ESPHome name. They can use the same HTTPS URL and renderer API key. Preserve the
+`X-Device-ID` header if you add another proxy in front of Northflank.
+
 ## Updates
 
 With continuous integration and deployment enabled, pushes to the selected branch

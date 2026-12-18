@@ -1,16 +1,26 @@
 # ESPHome e-paper desk dashboard
 
-A battery-powered calendar, weather and London transport display for the
-[Waveshare ESP32-S3-ePaper-1.54](https://docs.waveshare.com/ESP32-S3-ePaper-1.54).
-The board sends room temperature, humidity and battery voltage to a Python server
-on your LAN or behind an HTTPS proxy. The server returns a 200 × 200 monochrome PNG. Calendar credentials
-stay on the server, and the board skips the panel refresh if the image hasn't changed.
+A battery-powered calendar, weather and London transport display. The board sends
+room temperature, humidity and battery voltage to a Python server on your LAN or
+behind an HTTPS proxy. The server returns a monochrome PNG sized for the panel.
+Calendar credentials stay on the server, and the board skips the panel refresh if
+the image hasn't changed.
 
 | Agenda | Upcoming days | TfL departures |
 | :---: | :---: | :---: |
 | ![Next event and room readings](docs/screenshots/auto.png) | ![Six days with events](docs/screenshots/week.png) | ![Next trains and service status](docs/screenshots/tfl.png) |
 
 These previews use fictional events, readings and departures. Home Assistant is optional.
+
+## Supported hardware
+
+| Board | Panel | Firmware |
+| --- | --- | --- |
+| [Waveshare ESP32-S3-ePaper-1.54](https://docs.waveshare.com/ESP32-S3-ePaper-1.54) | 200 × 200 monochrome V2 | [`waveshare-epaper-154.yaml`](waveshare-epaper-154.yaml) |
+
+One renderer can serve [multiple displays](#multiple-displays). This is the only
+board profile currently included. See [Adding hardware](docs/adding-hardware.md)
+to contribute another board or panel layout.
 
 Choose where to run the renderer: **Python on your LAN** (below),
 [Docker or Podman](#run-with-docker-or-podman), or [Northflank](docs/northflank.md)
@@ -30,8 +40,9 @@ renderer/.venv/bin/python -m pip install -r renderer/requirements.txt
 ./renderer/run.example.sh --render preview.png --now 2026-11-02T08:00 --t 21.5 --rh 45 --bat 3.92
 ```
 
-The launcher writes this preview to `renderer/preview.png`. To run the authentication
-tests without fetching live data, use `renderer/.venv/bin/python -m unittest`.
+The launcher writes this preview to `renderer/preview.png`. The default layout is
+`200x200`; `--help` lists the available `--layout` choices for previews. To run the
+renderer tests without fetching live data, use `renderer/.venv/bin/python -m unittest`.
 
 With no `CALENDAR_ICS_URL`, the renderer uses demo events. It still requests live TfL
 and Open-Meteo data. For the server, run `./renderer/run.example.sh` and open
@@ -219,6 +230,33 @@ omit the USB mapping and `--group-add keep-groups` too.
 **Never share `secrets.yaml`, `local/`, `renderer/.env`, `.esphome/` or compiled firmware.** The build
 includes Wi-Fi credentials and the API key. Git ignore rules don't protect a ZIP of
 your working directory.
+
+## Multiple displays
+
+For a single board, nothing changes. For two or more, give each board a unique
+`device_name` before flashing it. In `local/settings.yaml`:
+
+```yaml
+device_name: office-display
+friendly_name: Office Display
+```
+
+Alternatively, when flashing several boards from one checkout, override the names
+on the command line. Repeat the same overrides for that board on future builds:
+
+```sh
+esphome -s device_name kitchen-display -s friendly_name 'Kitchen Display' run waveshare-epaper-154.yaml --device /dev/ttyACM0
+```
+
+Each board sends its ESPHome name in `X-Device-ID`. Forward this header through
+any proxy so that boards sharing an IP address keep separate sensor rounding
+history. Older firmware still works: without the header, the renderer uses the
+client IP. Update the renderer first and reflash each board to use named IDs.
+
+**Names are not credentials.** All displays on one renderer share the same feeds
+and, if enabled, the same renderer API key. Use separate renderer instances for
+private calendars that must not be shared. The CLI example also reuses the local
+Wi-Fi and ESPHome API/OTA secrets; use separate checkouts for distinct secrets.
 
 ## Updating
 

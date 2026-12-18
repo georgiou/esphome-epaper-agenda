@@ -1,16 +1,16 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Dashboard renderer for the 200x200 1-bit e-paper display.
+"""Dashboard renderer for monochrome e-paper displays.
 
 GET /dashboard_200x200.png?t=21.4&rh=48&bat=3.92&view=auto
-  t     room temperature, °C   (from the board's SHTC3)
+  t     room temperature, °C
   rh    relative humidity, %
   bat   battery voltage, V
   view  auto  the next event today, large, then the rest of today; if nothing is left today,
               the next day with events within 6 days. Spare rows show the following days.
         week  overview: the next six days that have events, one row each, up to 4 weeks ahead
         tfl   next departures from nearby stations, with line status underneath
-Text is never drawn below 18 px (about 2 mm on this panel); ordinary rows are 20 px. See FS_*.
+Optional X-Device-ID header: stable ESPHome name for sensor rounding behind a proxy.
 Missing, empty or implausible values are drawn as "--".
 GET /healthz  -> JSON with the age of each data source (for probes / monitoring).
 When RENDERER_API_KEY is set, both endpoints require Authorization: Bearer <key>.
@@ -43,7 +43,7 @@ Environment:
 
 From the renderer/ directory:
 Run:      python3 renderer.py [--port 8080] [--bind 127.0.0.1] [--font-dir DIR]
-Preview:  python3 renderer.py --render out.png [--view tfl] [--now 2026-11-02T08:00] [--bat 3.5]
+Preview:  python3 renderer.py --render out.png [--layout 200x200] [--view tfl] [--now 2026-11-02T08:00]
 Debug:    python3 renderer.py --dump [--now ...] [--days 7]  (prints private events)
 The server speaks plain HTTP. Put it behind an HTTPS proxy for remote access.
 """
@@ -51,7 +51,6 @@ import argparse
 import concurrent.futures
 import functools
 import hmac
-import io
 import ipaddress
 import json
 import logging
@@ -70,26 +69,29 @@ from zoneinfo import ZoneInfo
 
 import icalendar
 from dateutil.rrule import rrulestr
-from PIL import Image, ImageDraw, ImageFont
+from PIL import ImageFont
+
+if __package__:
+    from . import layouts
+else:  # Direct execution by the launcher and container.
+    import layouts
 
 log = logging.getLogger("renderer")
 
-W = H = 200
 TZ = ZoneInfo("Europe/London")
 VIEWS = ("auto", "week", "tfl")
 
 CAL_URLS = [u.strip() for u in os.environ.get("CALENDAR_ICS_URL", "").split(",") if u.strip()]
 CAL_REFRESH = 300            # s between calendar fetches
 CAL_STALE_AFTER = 3600       # s; older calendar data gets a marker in the header
-LOOKAHEAD_DAYS = 6           # auto view: how far ahead to look for the next day with events
-ITEM_DAYS = 2 * LOOKAHEAD_DAYS + 1   # events needed: that day, plus the days listed after it
-OVERVIEW_DAYS = 28           # overview: how far ahead to look for days with events
+ITEM_DAYS = 2 * layouts.common.LOOKAHEAD_DAYS + 1   # auto view and following days
+OVERVIEW_DAYS = layouts.common.OVERVIEW_DAYS
 CAL_MAX_BYTES = 20 << 20     # refuse absurdly large feeds instead of eating memory
 
 TFL_API = os.environ.get("TFL_API", "https://api.tfl.gov.uk").rstrip("/")
 TFL_APP_KEY = os.environ.get("TFL_APP_KEY", "")
 TFL_MODES = "tube,elizabeth-line,overground,dlr"
-TFL_LINES = [l.strip().lower() for l in os.environ.get("TFL_LINES", "").split(",") if l.strip()]
+TFL_LINES = [line.strip().lower() for line in os.environ.get("TFL_LINES", "").split(",") if line.strip()]
 TFL_REFRESH = 120            # s between TfL fetches
 TFL_STALE_AFTER = 900        # s; older line status is treated as unknown, not as "good"
 # statusSeverity values. Anything outside these two sets is a problem worth a warning bar.
@@ -105,9 +107,6 @@ DEPARTURES_STALE_AFTER = 300 # s; older departure data shows its age
 DEPARTURES_PER_PLATFORM = 2  # so one busy line doesn't crowd out the others
 DEPARTURE_DIRECTION = os.environ.get("DEPARTURE_DIRECTION", "").strip().lower()
 COMPASS = ("northbound", "southbound", "eastbound", "westbound")
-LINE_BADGES = {"bakerloo": "B", "central": "C", "circle": "Ci", "district": "D", "dlr": "DLR",
-               "elizabeth": "E", "hammersmith-city": "H", "jubilee": "J", "metropolitan": "M",
-               "northern": "N", "piccadilly": "P", "victoria": "V", "waterloo-city": "W"}
 
 
 def _env_number(name, default, kind=float):
@@ -129,11 +128,8 @@ FETCH_TIMEOUT = 15           # s per upstream request (background threads only)
 QUANT_TEMP = 0.5             # °C
 QUANT_RH = 5                 # %
 QUANT_BATTERY = 0.05         # V; keeps the gauge and the low-battery bar from flickering
-LOW_BATTERY_V = 3.55         # below this the footer turns into a warning
 # Plausible sensor ranges; anything outside is treated as missing rather than drawn.
 SANE = {"t": (-40.0, 85.0), "rh": (0.0, 100.0), "bat": (2.0, 5.0)}
-# Rough Li-ion curve: (volts, percent). Good enough for a 4-bar gauge.
-LIPO_CURVE = [(3.30, 0), (3.60, 10), (3.70, 30), (3.80, 50), (3.95, 75), (4.10, 95), (4.20, 100)]
 FONT_DIRS = ["/usr/share/fonts/dejavu-sans-fonts", "/usr/share/fonts/truetype/dejavu",
              "/usr/share/fonts/dejavu"]
 
@@ -302,8 +298,8 @@ class Store:
                 url += f"?app_key={TFL_APP_KEY}"
             try:
                 data = json.loads(_http_get(url, limit=5 << 20))
-                ids = {str(l["id"]).lower() for l in (data.get("lines") or [])
-                       if isinstance(l, dict) and l.get("id")}
+                ids = {str(line["id"]).lower() for line in (data.get("lines") or [])
+                       if isinstance(line, dict) and line.get("id")}
                 if not ids:
                     raise ValueError("no lines listed")
                 with self.lock:
@@ -440,7 +436,7 @@ class Hysteresis:
         if v is None:
             return None
         with self.lock:
-            if len(self.shown) > 512:                 # unbounded keys (client addresses, dates)
+            if len(self.shown) > 512:                 # bound device IDs, legacy addresses and dates
                 self.shown.clear()
             last = self.shown.get(key)
             if last is None or abs(v - last) >= 0.75 * step:
@@ -631,200 +627,6 @@ def get_items(now, days):
     return [i for i in items if i["end"] > now and i["start"] < hi]
 
 
-# --- Drawing ------------------------------------------------------------------------------------
-
-def fit(d, text, font, width):
-    """Truncate text with an ellipsis to fit width px."""
-    if width <= 0:
-        return ""
-    if d.textlength(text, font=font) <= width:
-        return text
-    lo, hi = 0, len(text)                             # binary search the longest prefix
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if d.textlength(text[:mid].rstrip() + "…", font=font) <= width:
-            lo = mid
-        else:
-            hi = mid - 1
-    return text[:lo].rstrip() + "…"
-
-
-def day_bounds(now, n):
-    """[local midnight, next local midnight) of the day n days from today. Calendar arithmetic
-    on the date, then localise: correct across DST changes (those days are 23 or 25 h)."""
-    dday = now.date() + timedelta(days=n)
-    lo = datetime(dday.year, dday.month, dday.day, tzinfo=TZ)
-    nxt = dday + timedelta(days=1)
-    return lo, datetime(nxt.year, nxt.month, nxt.day, tzinfo=TZ)
-
-
-def day_items(items, now, n):
-    """Events overlapping day n that haven't ended yet."""
-    lo, hi = day_bounds(now, n)
-    return [i for i in items if i["start"] < hi and i["end"] > lo and i["end"] > now]
-
-
-def auto_choice(items, now):
-    """What the auto view shows: ("day", n) for the agenda of day n (0 = today), or
-    ("week", None) when nothing is scheduled today or in the next LOOKAHEAD_DAYS days."""
-    for n in range(LOOKAHEAD_DAYS + 1):
-        if day_items(items, now, n):
-            return "day", n
-    return "week", None
-
-
-def agenda_rows(items, now, n=0):
-    """[(label, title, timed)] for day n. Labels: HH:MM; "All day" for all-day events and for
-    timed ones covering the whole day; "→HH:MM" for timed events that began earlier and end
-    that day. All-day rows first, then by start time."""
-    lo, hi = day_bounds(now, n)
-    rows = []
-    for i in day_items(items, now, n):
-        if i["all_day"] or (i["start"] <= lo and i["end"] >= hi):
-            label, whole = "All day", True
-        elif i["start"] < lo:
-            label, whole = "→" + i["end"].strftime("%H:%M"), False
-        else:
-            label, whole = i["start"].strftime("%H:%M"), False
-        rows.append((not whole, i["start"], label, i["title"], not whole))
-    rows.sort(key=lambda r: (r[0], r[1]))
-    return [(label, title, timed) for _, _, label, title, timed in rows]
-
-
-# Layout. The panel is 27.7 mm wide (7.2 px/mm): 18 px text has 1.8 mm capitals, 20 px 2.1 mm.
-# Nothing is drawn below FS_SMALL. Text is dark on white; inverted bars are bold and reserved
-# for warnings.
-FS_HEADER = 22               # date and outdoor temperature
-FS_HERO = (46, 40, 34, 28)   # the next event's time: the largest that fits the width
-FS_TITLE = 24                # the next event's title, on up to two lines
-FS_ROW = 20                  # every other row
-FS_DEPARTURE = 20            # times on the departures screen; destinations are 20, or 18 if long
-FS_SMALL = 18                # footer, "+N" counts, warning bars
-BODY_TOP = 34                # below the header rule
-BODY_BOTTOM = 168            # above the footer rule
-ROW_PITCH = 24
-
-
-def wrap(d, text, font, width, lines=2):
-    """Break text into at most `lines` lines of width px; an over-long last line gets a "…"."""
-    words, out, cur = text.split(), [], ""
-    for k, word in enumerate(words):
-        trial = f"{cur} {word}".strip()
-        if not cur or d.textlength(trial, font=font) <= width:
-            cur = trial
-        elif len(out) == lines - 1:
-            cur = " ".join([cur] + words[k:])         # everything left goes on the last line
-            break
-        else:
-            out.append(cur)
-            cur = word
-    out.append(cur)
-    return [fit(d, line, font, width) for line in out if line]
-
-
-def draw_message(d, F, text):
-    """A short notice centred in the body."""
-    lines = wrap(d, text, F.cb(FS_HEADER), W - 16, lines=3)
-    y = (BODY_TOP + BODY_BOTTOM) // 2 - len(lines) * 14
-    for line in lines:
-        d.text((W // 2, y), line, font=F.cb(FS_HEADER), fill=0, anchor="ma")
-        y += 28
-
-
-def draw_bar(d, F, text, y, h):
-    """Inverted warning bar."""
-    f = F.cb(FS_SMALL)
-    d.rectangle((0, y, W - 1, y + h - 1), fill=0)
-    d.text((4, y + (h - 22) // 2), fit(d, text, f, W - 8), font=f, fill=1)
-
-
-def draw_title(d, F, title, y):
-    """An event title in bold on up to two lines. Returns the y below it."""
-    for line in wrap(d, title, F.cb(FS_TITLE), W - 8):
-        d.text((4, y), line, font=F.cb(FS_TITLE), fill=0)
-        y += FS_TITLE + 3
-    return y + 3
-
-
-def draw_hero(d, F, label, title):
-    """Today's next event: its time as large as fits, then the title. Returns the y below it."""
-    f = next((F.b(s) for s in FS_HERO if d.textlength(label, font=F.b(s)) <= W - 8), F.b(FS_HERO[-1]))
-    y = BODY_TOP - 2
-    d.text((4, y), label, font=f, fill=0)
-    return draw_title(d, F, title, y + f.getbbox(label)[3] + 2)
-
-
-def draw_day_heading(d, F, when, label, title, timed):
-    """A later day's first event, or today's when it lasts all day: "Tomorrow   09:30", then the
-    title. Returns the y below it."""
-    d.text((4, BODY_TOP), when, font=F.c(FS_TITLE), fill=0)
-    if timed:
-        d.text((W - 4, BODY_TOP), label, font=F.cb(FS_TITLE), fill=0, anchor="ra")
-    else:
-        d.text((W - 4, BODY_TOP + 3), "all day", font=F.c(FS_ROW), fill=0, anchor="ra")
-    return draw_title(d, F, title, BODY_TOP + FS_TITLE + 5)
-
-
-def draw_event_row(d, F, label, title, y, more=0):
-    """"16:00 Library". more > 0 adds "+N" at the right for events that didn't fit."""
-    right = W - 4
-    if more:
-        txt = f"+{more}"
-        d.text((right, y + 2), txt, font=F.cb(FS_SMALL), fill=0, anchor="ra")
-        right -= d.textlength(txt, font=F.cb(FS_SMALL)) + 6
-    f = F.cb(FS_ROW)
-    d.text((4, y), label, font=f, fill=0)
-    x = 4 + max(d.textlength(label, font=f), d.textlength("00:00", font=f)) + 8
-    d.text((x, y), fit(d, title, F.c(FS_ROW), right - x), font=F.c(FS_ROW), fill=0)
-
-
-def draw_day_row(d, F, now, n, events, y, with_date):
-    """One row for a day: weekday (and day of the month), its first event, and "+N" for more."""
-    day_lo, _ = day_bounds(now, n)
-    f = F.cb(FS_ROW)
-    d.text((4, y), day_lo.strftime("%a"), font=f, fill=0)
-    x = 4 + d.textlength("Wed", font=f)               # the widest weekday, so titles line up
-    if with_date:
-        x += 4 + d.textlength("00", font=F.c(FS_ROW))
-        d.text((x, y), str(day_lo.day), font=F.c(FS_ROW), fill=0, anchor="ra")
-    x += 5 if with_date else 8
-    right = W - 2
-    if len(events) > 1:
-        more = f"+{len(events) - 1}"
-        d.text((right, y + 2), more, font=F.cb(FS_SMALL), fill=0, anchor="ra")
-        right -= d.textlength(more, font=F.cb(FS_SMALL)) + 6
-    d.text((x, y), fit(d, events[0]["title"], F.c(FS_ROW), right - x), font=F.c(FS_ROW), fill=0)
-
-
-def by_day_order(events):
-    """All-day events first, then by start time."""
-    return sorted(events, key=lambda i: (not i["all_day"], i["start"]))
-
-
-def overview_days(items, now, limit=6):
-    """[(n, events)] for the next `limit` days on which something starts, within OVERVIEW_DAYS.
-    Today also counts what is still running. An event lasting several days is listed on its
-    first day only, so a week's leave takes one row, not seven."""
-    out = []
-    for n in range(OVERVIEW_DAYS):
-        lo, _ = day_bounds(now, n)
-        events = [i for i in day_items(items, now, n) if n == 0 or i["start"] >= lo]
-        if events:
-            out.append((n, by_day_order(events)))
-            if len(out) == limit:
-                break
-    return out
-
-
-def draw_week(d, F, items, now):
-    """The overview: one row per day that has events."""
-    days = overview_days(items, now)
-    if not days:
-        draw_message(d, F, f"Nothing in the next {OVERVIEW_DAYS // 7} weeks")
-    for k, (n, events) in enumerate(days):
-        draw_day_row(d, F, now, n, events, BODY_TOP + 1 + k * 22, with_date=True)
-
-
 # --- Departures -------------------------------------------------------------------------------
 
 def wanted_direction(x):
@@ -851,62 +653,6 @@ def departure_rows(now, deps):
     return rows
 
 
-SHORT_PLACES = {"Harrow & Wealdstone": "Harrow", "Stonebridge Park": "Stonebridge",
-                "Battersea Power Station": "Battersea", "Golders Green": "Golders Grn"}
-
-
-def short_place(name):
-    """A shorter form of a destination, for when the full name doesn't fit."""
-    if name in SHORT_PLACES:
-        return SHORT_PLACES[name]
-    for a, b in ((" Park", " Pk"), (" Road", " Rd"), (" Street", " St"), (" Junction", " Jn"),
-                 (" Central", " Ctl")):
-        name = name.replace(a, b)
-    for a, b in ((" East", " E"), (" West", " W"), (" North", " N"), (" South", " S")):
-        if name.endswith(a):
-            name = name[:-len(a)] + b
-    return name
-
-
-def _badge(d, F, x, size):
-    """(text, font, left, width) of a departure row's line badge."""
-    badge = LINE_BADGES.get(x["line_id"], x["line"][:3])
-    bf = F.b(FS_SMALL) if len(badge) == 1 else F.cb(FS_SMALL)
-    bx = 4 + int(d.textlength("00:00", font=F.cb(size))) + 4
-    return badge, bf, bx, max(size, int(d.textlength(badge, font=bf)) + 6)
-
-
-def departure_style(d, F, rows, size):
-    """(font, abbreviate) for the destinations in rows, the same for every row: the largest
-    size from `size` down to FS_SMALL at which all names fit, in full or else abbreviated.
-    If none does, FS_SMALL abbreviated, and names that are still too long get a "…"."""
-    def fits(f, abbreviate):
-        for x in rows:
-            _, _, bx, bw = _badge(d, F, x, size)
-            name = short_place(x["dest"]) if abbreviate else x["dest"]
-            if d.textlength(name, font=f) > W - 2 - (bx + bw + 4):
-                return False
-        return True
-    for s in sorted({s for s in (size, FS_ROW, FS_SMALL) if s <= size}, reverse=True):
-        for abbreviate in (False, True):
-            if fits(F.c(s), abbreviate):
-                return F.c(s), abbreviate
-    return F.c(FS_SMALL), True
-
-
-def draw_departure_row(d, F, x, y, size, style):
-    """"13:42 [J] Stratford": time, line badge, destination (on the time's baseline)."""
-    f = F.cb(size)
-    d.text((4, y), x["when"].strftime("%H:%M"), font=f, fill=0)
-    badge, bf, bx, bw = _badge(d, F, x, size)
-    d.rectangle((bx, y + 1, bx + bw - 1, y + size + 2), fill=0)
-    d.text((bx + bw / 2, y + 2 + (size - 22) // 2), badge, font=bf, fill=1, anchor="ma")
-    df, abbreviate = style
-    x0 = bx + bw + 4
-    name = short_place(x["dest"]) if abbreviate else x["dest"]
-    d.text((x0, y + f.getmetrics()[0]), fit(d, name, df, W - 2 - x0), font=df, fill=0, anchor="ls")
-
-
 def line_status():
     """Status of the lines you use: those serving DEPARTURE_STOPS, plus TFL_LINES.
     None when there is no status newer than TFL_STALE_AFTER. Otherwise (problems, closed):
@@ -917,68 +663,11 @@ def line_status():
         local = set(TFL_LINES).union(*STORE.stop_lines.values())
     if tfl is None or time.time() - tfl[0] > TFL_STALE_AFTER:
         return None
-    mine = [l for l in tfl[1] if l[1].lower() in local or l[0].lower() in local]
-    problems = sorted((l for l in mine if l[2] not in TFL_STATUS_OK | TFL_STATUS_CLOSED),
-                      key=lambda l: (l[2], l[0]))
-    return problems, any(l[2] in TFL_STATUS_CLOSED for l in mine)
+    mine = [line for line in tfl[1] if line[1].lower() in local or line[0].lower() in local]
+    problems = sorted((line for line in mine if line[2] not in TFL_STATUS_OK | TFL_STATUS_CLOSED),
+                      key=lambda line: (line[2], line[0]))
+    return problems, any(line[2] in TFL_STATUS_CLOSED for line in mine)
 
-
-def draw_disruption_bar(d, F, mine, y, h):
-    """Inverted bar for the worst disruption: "Northern: Minor Delays +1" (+N = further lines).
-    When that is too wide, the line's badge stands in for its name, as on the departures rows."""
-    name, line_id, _, desc = mine[0]
-    more = f" +{len(mine) - 1}" if len(mine) > 1 else ""
-    f = F.cb(FS_SMALL)
-    d.rectangle((0, y, W - 1, y + h - 1), fill=0)
-    ty = y + (h - 22) // 2
-    for text in (f"{name}: {desc}{more}", f"{name}: {desc}"):
-        if d.textlength(text, font=f) <= W - 8:
-            d.text((4, ty), text, font=f, fill=1)
-            return
-    x, text = 4, f"{name}: {desc}"
-    badge = LINE_BADGES.get(line_id.lower())
-    if badge:
-        bf = F.b(FS_SMALL) if len(badge) == 1 else f
-        bw = max(20, int(d.textlength(badge, font=bf)) + 8)
-        d.rectangle((x, ty + 1, x + bw - 1, ty + 20), fill=1)
-        d.text((x + bw / 2, ty + 1), badge, font=bf, fill=0, anchor="ma")
-        x, text = x + bw + 6, desc + more
-    d.text((x, ty), fit(d, text, f, W - 4 - x), font=f, fill=1)
-
-
-def draw_departures(d, F, now, low_battery):
-    """Next departures from DEPARTURE_STOPS (clock times, so they stay right while the panel
-    sleeps). Bottom line: a problem on your lines, else the battery warning, else the age of
-    stale times, else the line status in two words."""
-    with STORE.lock:
-        deps = dict(STORE.departures)
-    rows = departure_rows(now, deps)
-    if not deps:
-        draw_message(d, F, "Departures unavailable")
-    elif not rows:
-        draw_message(d, F, "No departures listed")
-    style = departure_style(d, F, rows[:4], FS_DEPARTURE)
-    for k, x in enumerate(rows[:4]):
-        draw_departure_row(d, F, x, BODY_TOP + 1 + k * 33, FS_DEPARTURE, style)
-
-    status = line_status()
-    oldest = min((t for t, _, _ in deps.values()), default=None)
-    if status and status[0]:
-        draw_disruption_bar(d, F, status[0], 170, 30)
-    elif low_battery:
-        draw_bar(d, F, "Battery low", 170, 30)
-    else:
-        d.line((0, 170, W - 1, 170), fill=0, width=2)
-        if oldest and time.time() - oldest > DEPARTURES_STALE_AFTER:
-            text = datetime.fromtimestamp(oldest, TZ).strftime("Times as of %H:%M")
-        elif status is None:
-            text = "No line status"
-        else:
-            text = "Service closed" if status[1] else "Good service"
-        d.text((W // 2, 174), text, font=F.cb(FS_ROW), fill=0, anchor="ma")
-
-
-# --- The rows under the next event in the auto view ---------------------------------------------
 
 def _parse_commute(spec):
     """"Mon-Fri 08:00-09:00" -> (weekdays set, start minute, end minute); "" -> None."""
@@ -1013,39 +702,6 @@ def in_commute(now):
     return now.weekday() in wd and h0 <= m < h1
 
 
-def draw_slots(d, F, items, now, y, day_rows, after_day):
-    """Fill [y, BODY_BOTTOM] with rows, in order: the day's other events ("+N" on the last if
-    they don't all fit), a disruption on your lines (outside COMMUTE_WINDOW; inside it the
-    footer carries it), departures (inside COMMUTE_WINDOW only, as they change on every wake),
-    then the following days that have events."""
-    cap = (BODY_BOTTOM + 2 - y) // ROW_PITCH
-    if cap <= 0:
-        return
-    with STORE.lock:
-        deps = dict(STORE.departures)
-    commute = in_commute(now)
-    slots = [("event", r) for r in day_rows]
-    status = line_status()
-    if status and status[0] and not commute:
-        slots.append(("disruption", status[0]))
-    if commute:
-        slots += [("departure", x) for x in departure_rows(now, deps)[:2]]
-    slots += [("day", n) for n in range(after_day + 1, after_day + 1 + LOOKAHEAD_DAYS)
-              if day_items(items, now, n)]
-    hidden = max(0, len(day_rows) - cap)
-    style = departure_style(d, F, [x for kind, x in slots[:cap] if kind == "departure"], FS_ROW)
-    for k, (kind, x) in enumerate(slots[:cap]):
-        if kind == "event":
-            draw_event_row(d, F, x[0], x[1], y, more=hidden if k == cap - 1 else 0)
-        elif kind == "disruption":
-            draw_disruption_bar(d, F, x, y, ROW_PITCH)
-        elif kind == "departure":
-            draw_departure_row(d, F, x, y, FS_ROW, style)
-        else:                                         # a weekday repeats after 6 days: add the date
-            draw_day_row(d, F, now, x, by_day_order(day_items(items, now, x)), y, with_date=x > 6)
-        y += ROW_PITCH
-
-
 # --- Weather --------------------------------------------------------------------------------------
 
 def weather_kind(code):
@@ -1067,56 +723,6 @@ def weather_kind(code):
     if code >= 95:
         return "storm"
     return "rain"                                    # 61-67, 80-82
-
-
-def _cloud(d, x, y, ink, border=None):
-    """Cloud in a 24x14 box at x, y. border: draw it 1 px larger in that colour first."""
-    parts = [("e", (x, y + 5, x + 11, y + 14)), ("e", (x + 5, y, x + 18, y + 12)),
-             ("e", (x + 12, y + 4, x + 24, y + 14)), ("r", (x + 5, y + 8, x + 19, y + 14))]
-    passes = ((border, 1), (ink, 0)) if border is not None else ((ink, 0),)
-    for colour, grow in passes:
-        for kind, (a, b, c, e) in parts:
-            box = (a - grow, b - grow, c + grow, e + grow)
-            (d.ellipse if kind == "e" else d.rectangle)(box, fill=colour)
-
-
-def draw_weather_icon(d, x, y, kind, ink=1):
-    """28x28 icon; ink is the foreground (1 = white on the black header)."""
-    bg = 1 - ink
-    if kind == "sun":
-        cx, cy = x + 14, y + 14
-        d.ellipse((cx - 6, cy - 6, cx + 6, cy + 6), fill=ink)
-        for k in range(8):
-            a = k * math.pi / 4
-            d.line((cx + 9 * math.cos(a), cy + 9 * math.sin(a),
-                    cx + 12 * math.cos(a), cy + 12 * math.sin(a)), fill=ink, width=2)
-    elif kind == "partly":
-        cx, cy = x + 10, y + 9
-        d.ellipse((cx - 5, cy - 5, cx + 5, cy + 5), fill=ink)
-        for k in range(8):
-            a = k * math.pi / 4
-            d.line((cx + 7 * math.cos(a), cy + 7 * math.sin(a),
-                    cx + 9 * math.cos(a), cy + 9 * math.sin(a)), fill=ink, width=1)
-        _cloud(d, x + 4, y + 12, ink, border=bg)
-    elif kind == "fog":
-        for k, (a, b) in enumerate(((3, 23), (6, 26), (2, 20), (7, 25))):
-            d.line((x + a, y + 7 + 5 * k, x + b, y + 7 + 5 * k), fill=ink, width=2)
-    else:
-        _cloud(d, x + 2, y + (9 if kind == "cloud" else 3), ink)
-        if kind == "rain":
-            for k in range(3):
-                d.line((x + 9 + 6 * k, y + 20, x + 6 + 6 * k, y + 27), fill=ink, width=2)
-        elif kind == "drizzle":
-            for k in range(3):
-                d.ellipse((x + 7 + 6 * k, y + 21, x + 9 + 6 * k, y + 23), fill=ink)
-        elif kind == "snow":
-            for k in range(3):
-                cx, cy = x + 8 + 6 * k, y + 23 + (k % 2) * 2
-                d.line((cx - 2, cy, cx + 2, cy), fill=ink)
-                d.line((cx, cy - 2, cx, cy + 2), fill=ink)
-        elif kind == "storm":
-            d.polygon([(x + 15, y + 17), (x + 10, y + 24), (x + 14, y + 24), (x + 11, y + 28),
-                       (x + 19, y + 21), (x + 15, y + 21), (x + 18, y + 17)], fill=ink)
 
 
 def forecast(now):
@@ -1151,130 +757,24 @@ def quant(v, step):
     return None if v is None else round(v / step) * step + 0.0   # + 0.0: no "-0.0"
 
 
-def battery_pct(volts):
-    if volts is None:
-        return None
-    if volts <= LIPO_CURVE[0][0]:
-        return 0
-    for (v0, p0), (v1, p1) in zip(LIPO_CURVE, LIPO_CURVE[1:]):
-        if volts <= v1:
-            return p0 + (p1 - p0) * (volts - v0) / (v1 - v0)
-    return 100
-
-
-def draw_battery(d, x, y, pct, ink=0):
-    """20x11 px outline with 0-4 bars (bucketed so small drops don't redraw)."""
-    d.rectangle((x, y, x + 19, y + 10), outline=ink)
-    d.rectangle((x + 20, y + 3, x + 21, y + 7), fill=ink)
-    if pct is None:
-        d.line((x + 3, y + 3, x + 16, y + 7), fill=ink)
-        return
-    for k in range(min(4, round(pct / 25))):
-        d.rectangle((x + 2 + k * 4, y + 2, x + 4 + k * 4, y + 8), fill=ink)
-
-
-def draw_header(d, F, now):
-    """One line: weekday and date, then the outdoor forecast as an icon and the day's high.
-    No clock: the panel only refreshes when the bitmap changes, so a clock would force a
-    refresh on every wake and still be up to 15 minutes stale."""
-    right = W - 4
-    label = None
-    fc = forecast(now)
-    if fc is not None:
-        label, kind, tmax = fc[0], fc[1], fc[2]
-        temp = f"{tmax}°"
-        d.text((right, 2), temp, font=F.cb(FS_HEADER), fill=0, anchor="ra")
-        right -= d.textlength(temp, font=F.cb(FS_HEADER)) + 4
-        if kind:
-            draw_weather_icon(d, right - 28, 0, kind, ink=0)
-            right -= 32
-    date = now.strftime("%a %-d")
-    f = F.cb(FS_HEADER)
-    if label:                                         # evening: "Sun" marks tomorrow's forecast
-        need = d.textlength(label, font=F.c(FS_SMALL)) + 6
-        if 4 + d.textlength(date, font=f) + need > right:
-            f = F.cb(FS_ROW)                          # make room with a slightly smaller date
-        if 4 + d.textlength(date, font=f) + need <= right:
-            d.text((right, 5), label, font=F.c(FS_SMALL), fill=0, anchor="ra")
-    d.text((4, 2 if f is F.cb(FS_HEADER) else 4), date, font=f, fill=0)
-    d.line((0, 30, W - 1, 30), fill=0, width=2)
-
-
-def draw_footer(d, F, now, t, rh, bat, calendar_stale):
-    """Bottom line of the calendar views, by priority: a disruption on your lines during
-    COMMUTE_WINDOW, the battery warning, stale calendar data, else the room readings."""
-    status = line_status()
-    if status and status[0] and in_commute(now):
-        draw_disruption_bar(d, F, status[0], 170, 30)
-    elif bat is not None and bat < LOW_BATTERY_V:
-        draw_bar(d, F, "Battery low", 170, 30)
-        draw_battery(d, W - 28, 179, battery_pct(bat), ink=1)
-    else:
-        d.line((0, 170, W - 1, 170), fill=0, width=2)
-        room = ("--°" if t is None else f"{t:.1f}°") + " · " + ("--%" if rh is None else f"{rh:.0f}%")
-        d.text((6, 175), "Calendar offline" if calendar_stale else "Room " + room,
-               font=F.c(FS_SMALL), fill=0)
-        draw_battery(d, W - 28, 179, battery_pct(bat))
-
-
-_render_lock = threading.Lock()   # FreeType faces aren't thread-safe; renders take ~20 ms
-
-
-def render(t, rh, bat, fonts, now=None, view="auto"):
-    F = fonts
+def render(t, rh, bat, fonts, now=None, view="auto", layout=layouts.DEFAULT):
+    """Assemble a frame from the shared caches, independent of the target resolution."""
     now = now or datetime.now(TZ)
-    img = Image.new("1", (W, H), 1)       # 1 = white paper, 0 = black ink
-    d = ImageDraw.Draw(img)
-    with _render_lock:
-        draw_header(d, F, now)
-        if view == "tfl":
-            draw_departures(d, F, now, bat is not None and bat < LOW_BATTERY_V)
-        else:
-            items = get_items(now, OVERVIEW_DAYS if view == "week" else ITEM_DAYS)
-            if items is None:
-                draw_message(d, F, "Calendar unavailable")
-            elif view == "week":
-                draw_week(d, F, items, now)
-            else:
-                kind, n = auto_choice(items, now)
-                if kind == "week":
-                    draw_message(d, F, f"Nothing in the next {LOOKAHEAD_DAYS} days")
-                else:
-                    rows = agenda_rows(items, now, n)
-                    first = next((r for r in rows if r[2]), rows[0])    # the next timed event
-                    if n == 0 and first[2]:
-                        y = draw_hero(d, F, first[0], first[1])
-                    else:
-                        when = ("Today", "Tomorrow")[n] if n < 2 else day_bounds(now, n)[0].strftime("%a %-d")
-                        y = draw_day_heading(d, F, when, *first)
-                    d.line((4, y, W - 5, y), fill=0)
-                    draw_slots(d, F, items, now, y + 3, [r for r in rows if r is not first], n)
-            draw_footer(d, F, now, t, rh, bat, STORE.calendar_stale())
-    buf = io.BytesIO()
-    img.save(buf, "PNG", optimize=True)
-    return buf.getvalue()
-
-
-def render_error(msg, fonts=None):
-    """Last resort when render() raised: still a valid 200x200 PNG, so the board shows something
-    legible instead of counting a failure. Uses the normal fonts when they work, else Pillow's
-    built-in one."""
-    img = Image.new("1", (W, H), 1)
-    d = ImageDraw.Draw(img)
-    try:
-        with _render_lock:
-            d.text((4, 2), "Renderer error", font=fonts.cb(FS_HEADER), fill=0)
-            d.line((0, 30, W - 1, 30), fill=0, width=2)
-            for k, line in enumerate(wrap(d, clean(msg), fonts.c(FS_SMALL), W - 8, lines=7)):
-                d.text((4, BODY_TOP + k * 22), line, font=fonts.c(FS_SMALL), fill=0)
-    except Exception:
-        img.paste(1, (0, 0, W, H))
-        d.text((8, 8), "Renderer error", fill=0)
-        for k, line in enumerate([msg[i:i + 30] for i in range(0, min(len(msg), 270), 30)]):
-            d.text((8, 28 + 14 * k), line, fill=0)
-    buf = io.BytesIO()
-    img.save(buf, "PNG")
-    return buf.getvalue()
+    with STORE.lock:
+        deps = dict(STORE.departures)
+    oldest = min((stamp for stamp, _, _ in deps.values()), default=None)
+    stale_since = None
+    if oldest is not None and time.time() - oldest > DEPARTURES_STALE_AFTER:
+        stale_since = datetime.fromtimestamp(oldest, TZ)
+    days = OVERVIEW_DAYS if view == "week" else ITEM_DAYS
+    data = layouts.common.Dashboard(
+        now=now, view=view, temperature=t, humidity=rh, battery=bat,
+        items=get_items(now, days) if view != "tfl" else None,
+        calendar_stale=STORE.calendar_stale(), forecast=forecast(now),
+        departures=departure_rows(now, deps) if deps else None,
+        stale_departures_since=stale_since, line_status=line_status(), commute=in_commute(now),
+    )
+    return layouts.render(layout, data, fonts)
 
 
 class Fonts:
@@ -1293,7 +793,7 @@ class Fonts:
         else:
             log.warning("DejaVu Sans Condensed not found in %s; using the wider regular faces", directory)
             self.cb, self.c = self.b, loader("DejaVuSans.ttf")
-        self.b(FS_ROW), self.cb(FS_ROW), self.c(FS_ROW)   # load now, not on the first request
+        self.b(20), self.cb(20), self.c(20)   # load now, not on the first request
 
 
 def load_fonts(font_dir):
@@ -1343,20 +843,27 @@ def make_handler(fonts, api_key=None):
             if url.path == "/healthz":
                 self._send(200, "application/json", json.dumps(STORE.health()).encode(), head)
                 return
-            if url.path != "/dashboard_200x200.png":
+            match = re.fullmatch(r"/dashboard_([0-9]+x[0-9]+)\.png", url.path)
+            if not match or match[1] not in layouts.BY_SIZE:
                 self._send(404, "text/plain", b"not found\n", head)
                 return
+            size = match[1]
+            # Node names are non-secret labels, not credentials. Older firmware sent no ID.
+            ids = self.headers.get_all("X-Device-ID", [])
+            if ids and (len(ids) != 1 or not re.fullmatch(r"[a-z0-9_-]{1,63}", ids[0])):
+                self._send(400, "text/plain", b"invalid device id\n", head)
+                return
+            who = ("device", ids[0]) if ids else ("address", self.client_address[0])
             qs = parse_qs(url.query)
             view = qs.get("view", ["auto"])[0]
-            who = self.client_address[0]              # one board per address
             try:
                 png = render(STEADY((who, "t"), fnum(qs, "t"), QUANT_TEMP),
                              STEADY((who, "rh"), fnum(qs, "rh"), QUANT_RH),
                              STEADY((who, "bat"), fnum(qs, "bat"), QUANT_BATTERY),
-                             fonts, view=view if view in VIEWS else "auto")
+                             fonts, view=view if view in VIEWS else "auto", layout=size)
             except Exception as e:
                 log.error("render failed: %s", _error_kind(e))
-                png = render_error(_error_kind(e), fonts)
+                png = layouts.render_error(size, _error_kind(e), fonts)
             self._send(200, "image/png", png, head)
 
         def do_GET(self):
@@ -1434,9 +941,9 @@ def dump(now, days):
     if items is None:
         shown = "calendar unavailable"
     else:
-        kind, n = auto_choice(items, now)
+        kind, n = layouts.common.auto_choice(items, now)
         shown = ("6-day overview (nothing scheduled)" if kind == "week" else
-                 "today's agenda" if n == 0 else f"agenda for {day_bounds(now, n)[0]:%a %d %b}")
+                 "today's agenda" if n == 0 else f"agenda for {layouts.common.day_bounds(now, n)[0]:%a %d %b}")
     print(f"\nrender (view=auto) would show: {shown}")
 
     print(f"\nTfL: {TFL_API}  lines: {','.join(TFL_LINES) or '(only disrupted)'}")
@@ -1487,6 +994,8 @@ def main():
     ap.add_argument("--now", help="pretend it is this local time, e.g. 2026-11-02T08:00")
     ap.add_argument("--days", type=int, default=7, help="--dump window length")
     ap.add_argument("--render", metavar="FILE", help="write one PNG and exit (preview)")
+    ap.add_argument("--layout", choices=layouts.BY_SIZE, default=layouts.DEFAULT,
+                    help="panel size for --render (default: %(default)s)")
     ap.add_argument("--view", choices=VIEWS, default="auto")
     ap.add_argument("--t", type=float, help="preview temperature")
     ap.add_argument("--rh", type=float, help="preview humidity")
@@ -1508,7 +1017,7 @@ def main():
         qs = {k: [str(v)] for k, v in (("t", a.t), ("rh", a.rh), ("bat", a.bat)) if v is not None}
         with open(a.render, "wb") as f:
             f.write(render(quant(fnum(qs, "t"), QUANT_TEMP), quant(fnum(qs, "rh"), QUANT_RH),
-                           fnum(qs, "bat"), fonts, now=now, view=a.view))
+                           fnum(qs, "bat"), fonts, now=now, view=a.view, layout=a.layout))
         return
 
     # Listen first, so a request that arrives during start-up waits instead of being refused.

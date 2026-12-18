@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: GPL-3.0-only
+globals:
+  # Persisted (NVS) so they survive deep sleep. Written only when they change.
+  - id: shown_hash      # FNV-1a of the image currently on the panel; 0 = fallback/nothing
+    type: uint32_t
+    restore_value: yes
+    initial_value: "0"
+  - id: download_failures
+    type: int
+    restore_value: yes
+    initial_value: "0"
+  - id: holding_awake
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: force_refresh
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: view_idx         # 0 auto (agenda / week when today is done), 1 week, 2 TfL
+    type: int
+    restore_value: yes
+    initial_value: "0"
+  - id: fallback_sig     # what the fallback screen last showed; redraw only when it changes
+    type: int
+    restore_value: yes
+    initial_value: "0"
+  - id: ota_active
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: fetch_busy       # a download is in flight; online_image ignores updates meanwhile
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: fetch_started
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: refetch_pending  # a fetch was requested during a download; run it when that ends
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: boot_done        # nothing may sleep until on_boot has decided timer-wake vs awake window
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+script:
+  # Take fresh readings, then fetch the dashboard with them in the query string so the
+  # server can render them into the layout.
+  - id: fetch_dashboard
+    mode: queued
+    max_runs: 3
+    then:
+      - if:
+          condition:
+            # A download is in flight (the 30 s bound covers one that never reported back)
+            lambda: "return id(fetch_busy) && millis() - id(fetch_started) < 30000;"
+          then:
+            - lambda: "id(refetch_pending) = true;"
+          else:
+            - lambda: |-
+                id(fetch_busy) = true;
+                id(fetch_started) = millis();
+                id(refetch_pending) = false;
+            - script.execute: sample_sensors
+            - script.wait: sample_sensors
+            - online_image.set_url:
+                id: dynamic_image
+                url: !lambda |-
+                  static const char *const views[] = {"auto", "week", "tfl"};
+                  auto fmt = [](sensor::Sensor *s, const char *f) -> std::string {
+                    return s->has_state() && std::isfinite(s->state) ? str_sprintf(f, s->state) : "";
+                  };
+                  std::string base = "${dashboard_url}";
+                  return base + (base.find('?') == std::string::npos ? "?" : "&")
+                      + "t="     + fmt(id(room_temp), "%.1f")
+                      + "&rh="   + fmt(id(room_humidity), "%.0f")
+                      + "&bat="  + fmt(id(battery_voltage), "%.2f")
+                      + "&view=" + views[id(view_idx) >= 0 && id(view_idx) < 3 ? id(view_idx) : 0];
+                # update: true (default) starts the download
+
+  # The server or Wi-Fi is unreachable. The panel keeps the last image; after two failures in a
+  # row (or straight away if nothing was ever shown) it switches to the local fallback screen,
+  # redrawn only when what it would show changes. The counter stops at 2, so a long outage
+  # doesn't write flash on every wake.
+  - id: handle_failure
+    then:
+      - lambda: |-
+          if (id(download_failures) < 2) id(download_failures)++;
+          if (id(download_failures) < 2 && id(shown_hash) != 0) return;
+          auto q = [](sensor::Sensor *s, float step) -> int {
+            return s->has_state() && std::isfinite(s->state) ? (int) lroundf(s->state / step) : -9999;
+          };
+          int sig = q(id(room_temp), 0.5f) * 1000 + q(id(room_humidity), 5.0f) * 10 +
+                    (id(battery_voltage).has_state() && id(battery_voltage).state < 3.55f ? 1 : 0);
+          if (id(shown_hash) != 0 || sig != id(fallback_sig)) {
+            id(shown_hash) = 0;
+            id(fallback_sig) = sig;
+            id(epd_display).update();
+          }
+
+  - id: next_view
+    then:
+      - lambda: |-
+          id(view_idx) = (id(view_idx) + 1) % 3;
+          id(force_refresh) = true;
+      - script.execute: fetch_dashboard
+
+image:
+  - platform: online_image
+    url: ${dashboard_url}
+    # Only the non-secret node name may travel over plain HTTP.
+    request_headers: >-
+      ${ {'X-Device-ID': device_name, 'Authorization': settings.dashboard_authorization}
+         if dashboard_url.startswith('https://') and settings.get('dashboard_authorization')
+         else {'X-Device-ID': device_name} }
+    id: dynamic_image
+    format: PNG
+    type: BINARY
+    buffer_size: 8192
+    resize: ${dashboard_size}
+    # Fetches are driven explicitly (wifi on_connect, the interval below, the API action).
+    # A self-scheduled fetch fires during setup, before Wi-Fi, and its error would send a
+    # timer wake straight back to sleep.
+    update_interval: never
+    on_download_finished:
+      # Hash the decoded bitmap rather than relying on ETag/304: the ETag is lost on every
+      # deep sleep, and a 15-minute redraw of an unchanged image costs battery and panel wear.
+      - lambda: |-
+          id(fetch_busy) = false;
+          auto *img = id(dynamic_image);
+          const uint8_t *p = img->get_data_start();
+          const int w = img->get_buffer_width(), ht = img->get_buffer_height();
+          if (p == nullptr || w <= 0 || ht <= 0) return;
+          const size_t n = (size_t) ((w + 7) / 8) * ht;   // 1 bpp rows, byte-aligned
+          uint32_t h = 2166136261u;
+          for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
+          if (h == 0) h = 1;
+          bool changed = (h != id(shown_hash)) || id(download_failures) >= 2 || id(force_refresh);
+          id(download_failures) = 0;
+          id(force_refresh) = false;
+          if (changed) {
+            id(shown_hash) = h;
+            id(epd_display).update();
+          } else {
+            ESP_LOGI("dashboard", "Image unchanged, skipping refresh");
+          }
+      - if:
+          condition:
+            lambda: "return id(refetch_pending);"
+          then:
+            - script.execute: fetch_dashboard
+          else:
+            - script.execute: maybe_sleep
+    on_error:
+      - lambda: "id(fetch_busy) = false;"
+      - if:
+          condition:
+            not:
+              wifi.connected:
+          then:
+            - logger.log: "Fetch failed before Wi-Fi was up; not counting it"
+          else:
+            - script.execute: handle_failure
+            - if:
+                condition:
+                  lambda: "return id(refetch_pending);"
+                then:
+                  - script.execute: fetch_dashboard
+                else:
+                  - script.execute: maybe_sleep
