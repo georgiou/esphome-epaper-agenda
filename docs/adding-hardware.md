@@ -7,11 +7,12 @@ calendar fetcher or a separate server.
 
 ## Add a board profile
 
-1. Copy [`waveshare-epaper-154.yaml`](../waveshare-epaper-154.yaml) to a new file
-   at the repository root. Choose a unique default `device_name`, a friendly name
-   and a new `board` package path. Keep `secrets.yaml` and the optional `local/`
-   directory next to the entry point. Don't put personal settings in the profile.
-2. Create `firmware/boards/<board>/hardware.yaml`. Use the
+1. Choose a unique board ID suitable as an ESPHome device name: lowercase letters,
+   digits and internal hyphens. The shared entry point [`agenda.yaml`](../agenda.yaml)
+   uses `board_id` to select the hardware package and as the default `device_name`.
+   Keep `secrets.yaml` and optional `local/` overrides at the repository root.
+2. Create `firmware/boards/<board-id>/hardware.yaml`. `./flash.sh --list` discovers
+   it automatically. No new root YAML, script edits or registry entries are needed. Use the
    [Waveshare profile](../firmware/boards/waveshare-epaper-154/hardware.yaml) as a
    reference, **not** as a generic pinout. Verify power polarity, hold pins, wake
    sources, battery divider and panel driver against the new board's schematic
@@ -59,15 +60,17 @@ hook that needs no action, use `then: []`. Buttons can call `next_view` or
 ## Check a contribution
 
 From the repository root with the [renderer dependencies installed](../README.md#1-try-the-renderer),
-substitute the new entry point and size in these examples:
+substitute the new board ID and size in these examples. Confirm the ID appears in
+`--list` and the selected hardware is present in the resolved configuration:
 
 ```sh
 renderer/.venv/bin/python -m unittest
 for view in auto week tfl; do
   ./renderer/run.example.sh --render "preview-$view.png" --view "$view" --layout 200x200
 done
-esphome config waveshare-epaper-154.yaml
-esphome compile --only-generate waveshare-epaper-154.yaml
+./flash.sh --list
+esphome -s board_id waveshare-epaper-154 config agenda.yaml
+esphome -s board_id waveshare-epaper-154 compile --only-generate agenda.yaml
 ```
 
 Generation is not a hardware test. Before listing a board as supported, compile

@@ -14,9 +14,9 @@ These previews use fictional events, readings and departures. Home Assistant is 
 
 ## Supported hardware
 
-| Board | Panel | Firmware |
+| Board | Panel | Board ID |
 | --- | --- | --- |
-| [Waveshare ESP32-S3-ePaper-1.54](https://docs.waveshare.com/ESP32-S3-ePaper-1.54) | 200 × 200 monochrome V2 | [`waveshare-epaper-154.yaml`](waveshare-epaper-154.yaml) |
+| [Waveshare ESP32-S3-ePaper-1.54](https://docs.waveshare.com/ESP32-S3-ePaper-1.54) | 200 × 200 monochrome V2 | [`waveshare-epaper-154`](firmware/boards/waveshare-epaper-154/hardware.yaml) |
 
 One renderer can serve [multiple displays](#multiple-displays). This is the only
 board profile currently included. See [Adding hardware](docs/adding-hardware.md)
@@ -207,25 +207,38 @@ restores its default. Reflash after changing firmware settings.
 
 ### Install the firmware
 
+All boards use [`agenda.yaml`](agenda.yaml). The default is `waveshare-epaper-154`.
+Select a different hardware profile with `--board ID` in the launcher or `-s board_id ID`
+before the ESPHome command. Check the board ID against your hardware before flashing:
+the launcher lists available profiles but cannot identify the connected board.
+
 Use ESPHome **2026.10.1** to match the bundled display driver. First flash over USB;
 replace `/dev/ttyACM0` with the board's serial device. With the ESPHome CLI installed:
 
 ```sh
-esphome config waveshare-epaper-154.yaml
-esphome run waveshare-epaper-154.yaml --device /dev/ttyACM0
+esphome config agenda.yaml
+esphome -s board_id waveshare-epaper-154 run agenda.yaml --device /dev/ttyACM0
 ```
 
-Alternatively, with rootless Podman on Linux:
+Alternatively, use [flash.sh](flash.sh) with rootless Podman on Linux. It runs the
+pinned ESPHome version without mounting the whole checkout. Firmware inputs,
+including `secrets.yaml` and `local/` if present, are mounted read-only. The build
+cache in `.esphome/` is writable. The renderer's `.env` stays outside the container.
 
 ```sh
-podman run --rm -it --net host --group-add keep-groups \
-  --device=/dev/ttyACM0 -v "$PWD:/config:Z" \
-  ghcr.io/esphome/esphome:2026.10.1 run waveshare-epaper-154.yaml --device /dev/ttyACM0
+./flash.sh --list                  # List board IDs; no secrets or Podman required
+./flash.sh                         # Default board, USB on /dev/ttyACM0
+./flash.sh --board waveshare-epaper-154 --device /dev/ttyACM1
 ```
 
-For subsequent OTA uploads, wake the board with **PWR** and use its IP address in
-place of the serial device after `--device` in the ESPHome command. With Podman,
-omit the USB mapping and `--group-add keep-groups` too.
+For subsequent OTA uploads, wake the board with **PWR** and replace the example
+address with the board's IP. `--ota` skips USB passthrough:
+
+```sh
+./flash.sh --board waveshare-epaper-154 --ota --device 192.0.2.20
+```
+
+With the ESPHome CLI, use the board's IP instead of the serial device after `--device`.
 
 **Never share `secrets.yaml`, `local/`, `renderer/.env`, `.esphome/` or compiled firmware.** The build
 includes Wi-Fi credentials and the API key. Git ignore rules don't protect a ZIP of
@@ -233,8 +246,9 @@ your working directory.
 
 ## Multiple displays
 
-For a single board, nothing changes. For two or more, give each board a unique
-`device_name` before flashing it. In `local/settings.yaml`:
+The board ID selects hardware, not a physical device. By default `device_name` is
+the board ID. Give each display a unique `device_name`, especially when using two
+of the same model. In `local/settings.yaml`:
 
 ```yaml
 device_name: office-display
@@ -245,7 +259,7 @@ Alternatively, when flashing several boards from one checkout, override the name
 on the command line. Repeat the same overrides for that board on future builds:
 
 ```sh
-esphome -s device_name kitchen-display -s friendly_name 'Kitchen Display' run waveshare-epaper-154.yaml --device /dev/ttyACM0
+esphome -s device_name kitchen-display -s friendly_name 'Kitchen Display' run agenda.yaml --device /dev/ttyACM0
 ```
 
 Each board sends its ESPHome name in `X-Device-ID`. Forward this header through
@@ -266,10 +280,6 @@ current branch with `git pull --ff-only`, installs requirements into an existing
 If you started the renderer manually, restart it yourself. For Docker or Podman,
 rebuild the image and recreate the container. For [Northflank](docs/northflank.md#updates),
 deploy the updated Git branch instead.
-
-If upgrading from the old layout, move your existing `.env` to `renderer/.env`,
-[recreate the virtual environment](#1-try-the-renderer) under `renderer/` and, if used,
-relink the [systemd service](#optional-run-at-login-with-systemd) at its new path.
 
 Keep `secrets.yaml`, `renderer/.env` and `local/settings.yaml` private. They're ignored by Git;
 don't recopy the examples or regenerate the API key on updates. New defaults apply

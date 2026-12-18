@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Keep private overrides next to this entry point, not in the shared packages.
 substitutions:
+  board_id: waveshare-epaper-154
   dashboard_url: !secret dashboard_url
   settings: !include_dir_merge_named local
-  device_name: ${settings.get('device_name', 'waveshare-epaper-154')}
+  device_name: ${settings.get('device_name', board_id)}
   friendly_name: ${settings.get('friendly_name', 'Desk E-Paper Display')}
 
 esphome:
@@ -11,7 +12,7 @@ esphome:
   friendly_name: ${friendly_name}
 
 packages:
-  board: !include firmware/boards/waveshare-epaper-154/hardware.yaml
+  board: !include firmware/boards/${board_id}/hardware.yaml
   connectivity: !include firmware/common/connectivity.yaml
   dashboard: !include firmware/common/dashboard.yaml
   scheduling: !include firmware/common/scheduling.yaml
